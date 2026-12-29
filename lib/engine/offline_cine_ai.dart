@@ -142,7 +142,10 @@ class OfflineCineAI {
         : (capabilities.supportedFps.contains(24)
             ? 24
             : capabilities.supportedFps.first);
-    final isVeryBright = telemetry.avgLum > 168 || telemetry.p95Lum > 238;
+    // Only treat the scene as outdoor daylight (disabling 50Hz anti-flicker) when the
+    // OVERALL frame is bright — a small bright laptop screen or bulb inside an indoor room
+    // still needs 50Hz anti-flicker protection!
+    final isVeryBright = telemetry.avgLum > 168;
     final apply50Hz = india50HzGrid && !isVeryBright;
     final shutterDenom = apply50Hz ? (fps >= 50 ? 100 : 50) : fps * 2;
     final shutterNs = (1000000000 / shutterDenom).round();
