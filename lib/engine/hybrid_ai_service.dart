@@ -3,50 +3,66 @@ import 'package:http/http.dart' as http;
 import '../models/cine_models.dart';
 
 /// Optional Hybrid Cloud AI Booster (Gemini 2.5 Flash free tier).
-/// Only runs when the user flips the "Hybrid AI" switch ON and supplies an API key.
-/// Automatically falls back to the 100% Offline Inbuilt AI if offline or if any error occurs.
+/// Only runs when the user flips the "Hybrid AI" switch ON and provides an API key.
+/// Automatically falls back to the 100% Offline Inbuilt AI if offline or on any error.
 class HybridAIService {
   static const String _endpoint =
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 
   Future<ScenePlan?> enhanceWithCloudVision({
     required String apiKey,
-    required Map<ScoutAngle, ScoutFrame> scoutFrames,
+    required List<PanSample> panSamples,
     required ScenePlan offlineBaseline,
   }) async {
-    if (apiKey.trim().isEmpty || scoutFrames.isEmpty) return null;
+    final frames = panSamples.where((s) => s.jpegBytes != null).toList();
+    if (apiKey.trim().isEmpty || frames.isEmpty) return null;
+
+    // Pick up to 4 evenly spaced keyframes across the 360° pan sweep
+    final selected = <PanSample>[];
+    if (frames.length <= 4) {
+      selected.addAll(frames);
+    } else {
+      for (int i = 0; i < 4; i++) {
+        final idx = ((i * (frames.length - 1)) / 3).round();
+        selected.add(frames[idx]);
+      }
+    }
 
     try {
+      final mapInfo = offlineBaseline.surroundingsMap;
       final parts = <Map<String, dynamic>>[
         {
           'text': '''
 You are a master mobile cinematographer and director.
-The user scanned their surroundings before shooting a cinematic video.
-Offline sensor baseline:
+The user just performed a live 360° pan scout of their location.
+Offline on-device sensor + ML Kit summary:
 - Scene: ${offlineBaseline.sceneType}
-- FPS: ${offlineBaseline.settings.fps}, Shutter: ${offlineBaseline.settings.shutterLabel}, ISO: ${offlineBaseline.settings.iso}, WB: ${offlineBaseline.settings.whiteBalanceKelvin}K, EV: ${offlineBaseline.settings.exposureCompensationEv}
+- Key Light angle: ${mapInfo?.keyLightYawDeg.round() ?? 0}°
+- Cleanest Background angle: ${mapInfo?.cleanestBgYawDeg.round() ?? 0}°
+- Face detected: ${mapInfo?.hasFaceDetected ?? false}
+- Locked Hardware: ${offlineBaseline.settings.fps}fps, ${offlineBaseline.settings.shutterLabel}, ISO ${offlineBaseline.settings.iso}, WB ${offlineBaseline.settings.whiteBalanceKelvin}K, EV ${offlineBaseline.settings.exposureCompensationEv}
 
-Inspect the attached location photos and return STRICT JSON ONLY (no markdown fences) with this exact structure:
+Inspect the attached 360° keyframe photos and return STRICT JSON ONLY (no markdown fences):
 {
-  "headlineAdvice": "One punchy 1-sentence director instruction naming actual things you see in the location",
-  "cinemaScore": 85,
+  "headlineAdvice": "One punchy 1-sentence director instruction naming actual objects/windows/lighting you see",
+  "cinemaScore": 86,
   "tricks": [
-    {"category": "Where to Shoot", "title": "Short title", "detail": "Exact spot & direction based on what is visible in the photos"},
-    {"category": "Camera Angle", "title": "Short title", "detail": "Exact height, lens, and framing trick"},
-    {"category": "Camera Movement", "title": "Short title", "detail": "Exact movement that fits this space"},
-    {"category": "Pro Hack", "title": "Short title", "detail": "One specific lighting, clutter, or foreground trick for this exact room/place"}
+    {"category": "Where to Shoot", "title": "Short title", "detail": "Exact spot & angle using visible room/outdoor landmarks"},
+    {"category": "Camera Angle", "title": "Short title", "detail": "Exact height, lens, framing, and headroom tip"},
+    {"category": "Camera Movement", "title": "Short title", "detail": "Exact move (push-in, orbit, whip-pan, lock-off) suited to this space"},
+    {"category": "Pro Hack", "title": "Short title", "detail": "Specific foreground, reflection, practical light, or clutter trick"}
   ]
 }
 '''
         }
       ];
 
-      for (final entry in scoutFrames.entries) {
-        parts.add({'text': 'View: ${entry.key.title}'});
+      for (final sample in selected) {
+        parts.add({'text': 'Pan angle: ${sample.yawDeg.round()}°'});
         parts.add({
           'inline_data': {
             'mime_type': 'image/jpeg',
-            'data': base64Encode(entry.value.jpegBytes),
+            'data': base64Encode(sample.jpegBytes!),
           }
         });
       }
@@ -70,8 +86,8 @@ Inspect the attached location photos and return STRICT JSON ONLY (no markdown fe
       if (response.statusCode != 200) return null;
 
       final data = jsonDecode(response.body) as Map<String, dynamic>;
-      final text = data['candidates']?[0]?['content']?['parts']?[0]?['text']
-          as String?;
+      final text =
+          data['candidates']?[0]?['content']?['parts']?[0]?['text'] as String?;
       if (text == null || text.isEmpty) return null;
 
       final parsed = jsonDecode(text) as Map<String, dynamic>;
@@ -86,19 +102,21 @@ Inspect the attached location photos and return STRICT JSON ONLY (no markdown fe
           .toList();
 
       return ScenePlan(
-        engineUsed: 'Hybrid AI (Offline Sensor + Gemini Vision)',
+        engineUsed: 'Hybrid AI (Offline ML + Gemini Vision)',
         sceneType: offlineBaseline.sceneType,
         cinemaScore:
             (parsed['cinemaScore'] as num?)?.toInt().clamp(40, 99) ??
                 offlineBaseline.cinemaScore,
-        headlineAdvice: (parsed['headlineAdvice'] ?? offlineBaseline.headlineAdvice)
-            .toString(),
+        headlineAdvice:
+            (parsed['headlineAdvice'] ?? offlineBaseline.headlineAdvice)
+                .toString(),
+        voiceSummary: offlineBaseline.voiceSummary,
         settings: offlineBaseline.settings,
         tricks: tricks.isNotEmpty ? tricks : offlineBaseline.tricks,
         subjectMetrics: offlineBaseline.subjectMetrics,
+        surroundingsMap: offlineBaseline.surroundingsMap,
       );
     } catch (_) {
-      // Seamless fallback to 100% offline plan
       return null;
     }
   }

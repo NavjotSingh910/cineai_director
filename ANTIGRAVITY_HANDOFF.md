@@ -1,0 +1,85 @@
+# CineAI Director — Complete Project Backup & Antigravity Handoff
+
+> **Quick Start for Antigravity / Next AI Agent:**
+> Read this entire file first. Do NOT ask the user to re-explain the app idea, platform plan, or repo setup. Everything is documented below, including an honest breakdown of why v1 is basic and the exact v2 upgrades needed to make this feel like a real pro cinema camera app.
+
+---
+
+## 1. User's Exact Vision & Requirements
+- **App Name:** CineAI Director
+- **Core Goal:** A fast, pro-grade mobile cinematic videography camera app with **100% Offline Inbuilt AI** by default, plus a **Hybrid ON/OFF toggle** so the user can optionally turn on free cloud vision AI (e.g., Gemini 2.5 Flash) whenever they want deeper scene coaching.
+- **Pre-Shot Surroundings Scout:** Before starting a shot, the app asks for **all views of the surroundings** (guided pan/scan or multi-angle views) so the AI understands the full environment—lighting sources, shadows, background, clutter, depth—and then:
+  1. **Automatically adjusts real camera hardware settings** like a pro cinematographer (FPS: 24/30/60, 180° shutter rule with 50Hz India indoor anti-flicker `1/50s`/`1/100s`, ISO, Kelvin White Balance, EV, Focus, Lens).
+  2. **Coaches the user on every trick:** exact spot to stand, where to place the subject, camera angle & height, framing, camera movement (push-in, parallax, orbit, lock-off), and lighting/foreground hacks.
+- **Platform Roadmap:**
+  - **Phase 1 (Current):** Android APK (built cleanly via GitHub Actions).
+  - **Phase 2 (Next):** Move the same Flutter codebase to **iPhone 13 (iOS)** with native `AVFoundation` manual camera control.
+- **User Preferences & Environment:**
+  - Location: Punjab, India (50Hz indoor LED/tubelight grid—anti-flicker matters).
+  - Languages: English, Punjabi, Hindi.
+  - PC: Windows 11 laptop (`E:\Coding Projects\aPP\cineai_director`), Java 24, Python 3.14, Git installed; Flutter & Android SDK are **not** installed locally yet (currently building APK via GitHub Actions in ~5 min).
+  - GitHub Repo: `https://github.com/NavjotSingh910/cineai_director.git` (branch `main`, first build already verified green).
+
+---
+
+## 2. Current Project Structure (v1 Baseline — Working APK)
+Root folder: `E:\Coding Projects\aPP\cineai_director`
+
+| File | Current Role in v1 |
+|---|---|
+| `pubspec.yaml` | Flutter 3.24+ config (`camera`, `image`, `http`, `shared_preferences`, `sensors_plus`, `path_provider`, `permission_handler`). |
+| `lib/main.dart` | Dark cinema HUD, Hybrid ON/OFF toggle, 4-angle scout wizard, Rule-of-Thirds grid, live accelerometer horizon level, basic video recording, Director Tricks bottom sheet. |
+| `lib/models/cine_models.dart` | Models: `ScoutAngle`, `ShootStyle`, `ScoutFrame`, `ProCameraSettings`, `DirectorTrick`, `FrameMetrics`, `ScenePlan`. |
+| `lib/engine/offline_cine_ai.dart` | v1 offline pixel-math analyzer (luminance, contrast, highlight/shadow clip %, Kelvin estimate, left/right/top light direction, Sobel edge clutter, 50Hz shutter math, rule-based tricks). |
+| `lib/engine/hybrid_ai_service.dart` | Optional Gemini 2.5 Flash REST client when Hybrid toggle is ON, with automatic fallback to offline engine. |
+| `lib/services/camera_hardware_bridge.dart` | MethodChannel (`com.cineai.director/pro_camera`) + Flutter `CameraController` EV/AF/AE lock. |
+| `android/app/src/main/kotlin/com/cineai/cineai_director/MainActivity.kt` | Android Camera2 capability inspector & MethodChannel handler. |
+| `android/app/src/main/AndroidManifest.xml` | Camera, Mic, Internet permissions + Flutter embedding v2 config. |
+| `ios/Runner/ProCameraBridge.swift` | Phase 2 iOS `AVFoundation` stub (custom ISO, exposure duration, locked Kelvin WB). |
+| `.github/workflows/build_app.yml` | Verified GitHub Actions workflow that runs `flutter create` scaffolding, `flutter pub get`, `flutter build apk --release`, and uploads `CineAI-Director-Android-APK`. |
+| `../cineai_live_tester.html` | Standalone browser tester for the offline AI engine + Hybrid toggle. |
+
+---
+
+## 3. Honest Audit: Why v1 Feels Basic (Priority v2 Fixes for Antigravity)
+The user tested v1 and rightly felt it is too basic compared to a real pro cinema app. Focus on these 5 high-impact upgrades in order:
+
+### Priority 1 — Real Native Android Camera2 Pro Pipeline (True Hardware Manual Control)
+- **v1 Limitation:** Flutter's default `camera` plugin does **not** expose real manual ISO, manual shutter speed, manual Kelvin WB, or real 24/60fps locking. `MainActivity.kt` currently only *reads* capabilities and returns a text string; only EV/AF/AE lock is actually applied.
+- **v2 Fix:** Build a dedicated Android native `PlatformView` (`TextureView` + `Camera2` `CameraCaptureSession` + `MediaRecorder` / `CameraX Camera2Interop`) that **actually sets**:
+  - `CaptureRequest.CONTROL_AE_MODE_OFF`
+  - `CaptureRequest.SENSOR_SENSITIVITY` (real manual ISO)
+  - `CaptureRequest.SENSOR_EXPOSURE_TIME` (real 180° shutter in nanoseconds, e.g. `1/50s` = `20_000_000` ns)
+  - `CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX` + `COLOR_CORRECTION_GAINS` (real Kelvin WB)
+  - `CaptureRequest.LENS_FOCUS_DISTANCE` (manual focus + focus peaking)
+  - `CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE` (true 24 / 30 / 60 fps)
+  - Lens switching (`0.5x` ultrawide, `1x` main, `2x` tele) by enumerating physical back camera IDs.
+
+### Priority 2 — Real On-Device ML / Offline AI (Beyond Simple Pixel Math)
+- **v1 Limitation:** `offline_cine_ai.dart` only uses simple RGB averages and Sobel edge counts, so its advice feels generic.
+- **v2 Fix:** Upgrade the 100% offline engine with real on-device ML models:
+  - **Live Video Scout (360° Pan Scan):** Instead of tapping 4 separate photos, let the user slowly pan their phone for 5 seconds while the app auto-samples frames + gyroscope angles to build a real 360° light & clutter map.
+  - **On-Device ML (`google_mlkit_face_detection`, `google_mlkit_selfie_segmentation`, `tflite_flutter` / MediaPipe):** Detect actual faces, subjects, sky/windows, horizon tilt, headroom, and eye-line placement in real time.
+  - **Optional On-Device Small VLM / LLM (`mediapipe_genai` / Gemma 2B/3n or SmolVLM):** True offline natural-language director coaching with zero internet when the phone has enough RAM, while keeping Hybrid Gemini Vision ON/OFF toggle for instant deep cloud coaching.
+
+### Priority 3 — Pro Cinema Viewfinder & UI/UX (Blackmagic Camera / Kino Level)
+- **v1 Limitation:** Basic Flutter buttons and a static bottom sheet.
+- **v2 Fix:**
+  - True **live RGB / Luma Histogram** + **Zebra Stripes** (highlight clipping overlay) + **Focus Peaking** overlay.
+  - **Tap-to-Focus & Exposure Split Reticle** + smooth tactile **pro wheel sliders** for ISO, Shutter, Kelvin WB, EV, and Manual Focus.
+  - **Live On-Screen AR Director Cues:** Real-time arrows/guides on the viewfinder ("Move 2 steps left", "Lower camera to chest height", "Hold steady — push in slowly", "Watch headroom") instead of hiding tips inside a popup sheet.
+  - **Cinematic LUT / Color Grade Previews** (Teal & Orange, Warm Film, Moody Natural, Rec.709) + clean gallery playback & export.
+
+### Priority 4 — Spoken Voice Director (Hands-Free Shooting)
+- Add optional offline TTS (`flutter_tts`) coaching in English / Hindi / Punjabi so the app *speaks* positioning and movement cues while the user holds the phone.
+
+### Priority 5 — Phase 2: iPhone 13 (iOS) Native Build
+- Wire `ios/Runner/ProCameraBridge.swift` into a full `AVCaptureSession` `PlatformView` with real manual ISO, shutter, Kelvin WB, and lens switching.
+- Add a `macos-latest` job in `.github/workflows/build_app.yml` to build an unsigned `.ipa` for sideloading on iPhone 13 via AltStore / Sideloadly.
+
+---
+
+## 4. Build & Git Notes
+- **GitHub Actions CI:** `.github/workflows/build_app.yml` currently builds on `ubuntu-latest` with Java 17 + Flutter `3.24.5` (`flutter build apk --release`).
+- **Known Warning to Clean Up in v2:** `flutter_plugin_android_lifecycle` requested `compileSdk = 35` (the build still succeeded in 5m 7s, but explicitly setting `compileSdk = 35` and `minSdk = 24` in `android/app/build.gradle` will keep Gradle clean as new plugins like ML Kit / Camera2Interop are added).
+- **Local Git:** Already initialized on branch `main` at `E:\Coding Projects\aPP\cineai_director` with remote `origin` pointing to `https://github.com/NavjotSingh910/cineai_director.git`.

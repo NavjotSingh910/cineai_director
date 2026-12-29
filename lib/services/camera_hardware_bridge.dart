@@ -1,79 +1,152 @@
-import 'package:camera/camera.dart';
+import 'dart:async';
 import 'package:flutter/services.dart';
 import '../models/cine_models.dart';
 
-/// Bridges our AI-calculated ProCameraSettings to native hardware camera controls.
-/// - Phase 1 (Android): Uses Camera2 MethodChannel + CameraController EV/Focus/Exposure Lock.
-/// - Phase 2 (iOS): Same channel name hooks directly into AVFoundation in Runner/AppDelegate.swift.
+/// Unified native camera hardware bridge.
+/// - Phase 1 (Android): Drives our custom Camera2 Pro PlatformView (`com.cineai.director/camera_view`)
+///   with real manual ISO, shutter ns, Kelvin WB gains, manual focus, locked FPS, MediaRecorder,
+///   and real-time YUV + ML Kit Face Detection telemetry stream.
+/// - Phase 2 (iOS): Same contract plugs straight into AVFoundation `ProCameraBridge.swift`.
 class CameraHardwareBridge {
+  static const String viewType = 'com.cineai.director/camera_view';
   static const MethodChannel _channel =
       MethodChannel('com.cineai.director/pro_camera');
+  static const EventChannel _telemetryChannel =
+      EventChannel('com.cineai.director/telemetry');
 
-  /// Queries whether the phone's camera sensor supports full manual Camera2 / AVFoundation control.
-  Future<Map<String, dynamic>> getHardwareCapabilities() async {
+  Stream<LiveTelemetry>? _telemetryStream;
+
+  Stream<LiveTelemetry> get telemetryStream {
+    _telemetryStream ??= _telemetryChannel
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .map((event) => LiveTelemetry.fromMap(event as Map<dynamic, dynamic>));
+    return _telemetryStream!;
+  }
+
+  Future<CameraCapabilities> getHardwareCapabilities() async {
     try {
       final result =
           await _channel.invokeMapMethod<String, dynamic>('getCapabilities');
-      if (result != null) return result;
-    } catch (_) {
-      // Fallback when running on emulator/web or before native channel init
-    }
-    return {
-      'hardwareLevel': 'STANDARD',
-      'supportsManualSensor': false,
-      'minIso': 50,
-      'maxIso': 3200,
-    };
+      if (result != null) return CameraCapabilities.fromMap(result);
+    } catch (_) {}
+    return const CameraCapabilities();
   }
 
-  /// Applies AI-calculated settings to both Flutter CameraController and native hardware bridge.
-  Future<String> applySettings({
-    required CameraController? controller,
-    required ProCameraSettings settings,
-  }) async {
-    final applied = <String>[];
-
-    // 1. Apply via Flutter CameraController (works immediately on both Android & iOS)
-    if (controller != null && controller.value.isInitialized) {
-      try {
-        final minEv = await controller.getMinExposureOffset();
-        final maxEv = await controller.getMaxExposureOffset();
-        final targetEv = settings.exposureCompensationEv.clamp(minEv, maxEv);
-        await controller.setExposureOffset(targetEv);
-        await controller.setExposureMode(ExposureMode.locked);
-        await controller.setFocusMode(FocusMode.locked);
-        applied.add('EV ${targetEv.toStringAsFixed(1)} Locked');
-        applied.add('AF/AE Locked');
-      } catch (_) {}
-    }
-
-    // 2. Apply deep hardware manual controls (ISO, Shutter ns, Kelvin WB, FPS) via Native Bridge
+  Future<String> applySettings(ProCameraSettings settings) async {
     try {
-      final nativeRes = await _channel.invokeMethod<String>(
+      final res = await _channel.invokeMethod<String>(
         'applyProSettings',
         settings.toNativeMap(),
       );
-      if (nativeRes != null && nativeRes.isNotEmpty) {
-        applied.add(nativeRes);
-      }
-    } catch (_) {
-      // Graceful fallback on devices that restrict Camera2 MANUAL_SENSOR
-    }
-
-    if (applied.isEmpty) {
-      return 'Settings ready: ${settings.fps}fps • ${settings.shutterLabel} • ISO ${settings.iso} • ${settings.whiteBalanceKelvin}K';
-    }
-    return applied.join(' • ');
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return '${settings.fps}fps • ${settings.shutterLabel} • ISO ${settings.iso} • ${settings.whiteBalanceKelvin}K';
   }
 
-  /// Unlocks auto exposure/focus when scouting a new location.
-  Future<void> unlockAuto(CameraController? controller) async {
-    if (controller != null && controller.value.isInitialized) {
-      try {
-        await controller.setExposureMode(ExposureMode.auto);
-        await controller.setFocusMode(FocusMode.auto);
-        await controller.setExposureOffset(0.0);
-      } catch (_) {}
+  Future<double> setZoom(double zoom) async {
+    try {
+      final res = await _channel.invokeMethod<double>('setZoom', {'zoom': zoom});
+      if (res != null) return res;
+    } catch (_) {}
+    return zoom;
+  }
+
+  Future<Map<String, dynamic>> switchLens(String roleOrId) async {
+    try {
+      final res = await _channel
+          .invokeMapMethod<String, dynamic>('switchLens', {'lens': roleOrId});
+      if (res != null) return res;
+    } catch (_) {}
+    return {'ok': false};
+  }
+
+  Future<void> setFocusPoint(double normX, double normY) async {
+    try {
+      await _channel.invokeMethod('setFocusPoint', {
+        'x': normX.clamp(0.05, 0.95),
+        'y': normY.clamp(0.05, 0.95),
+      });
+    } catch (_) {}
+  }
+
+  Future<void> setAnalysisConfig({
+    required bool zebras,
+    required bool peaking,
+    required bool faceDetection,
+  }) async {
+    try {
+      await _channel.invokeMethod('setAnalysisConfig', {
+        'zebras': zebras,
+        'peaking': peaking,
+        'faceDetection': faceDetection,
+      });
+    } catch (_) {}
+  }
+
+  Future<Uint8List?> captureScoutFrame({
+    int maxWidth = 720,
+    int quality = 78,
+  }) async {
+    try {
+      return await _channel.invokeMethod<Uint8List>('captureScoutFrame', {
+        'maxWidth': maxWidth,
+        'quality': quality,
+      });
+    } catch (_) {
+      return null;
     }
+  }
+
+  Future<Map<String, dynamic>> startRecording({
+    String quality = '1080p',
+    int fps = 24,
+  }) async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>(
+        'startRecording',
+        {'quality': quality, 'fps': fps},
+      );
+      if (res != null) return res;
+    } catch (e) {
+      return {'ok': false, 'error': '$e'};
+    }
+    return {'ok': false, 'error': 'Unknown recorder error'};
+  }
+
+  Future<Map<String, dynamic>> stopRecording() async {
+    try {
+      final res =
+          await _channel.invokeMapMethod<String, dynamic>('stopRecording');
+      if (res != null) return res;
+    } catch (e) {
+      return {'ok': false, 'error': '$e'};
+    }
+    return {'ok': false, 'error': 'Unknown stop error'};
+  }
+
+  Future<List<RecordedClip>> getLastClips() async {
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('getLastClips');
+      if (raw != null) {
+        return raw
+            .whereType<Map<dynamic, dynamic>>()
+            .map(RecordedClip.fromMap)
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> pauseCamera() async {
+    try {
+      await _channel.invokeMethod('pauseCamera');
+    } catch (_) {}
+  }
+
+  Future<void> resumeCamera() async {
+    try {
+      await _channel.invokeMethod('resumeCamera');
+    } catch (_) {}
   }
 }

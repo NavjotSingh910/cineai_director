@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -10,6 +10,10 @@ import 'engine/hybrid_ai_service.dart';
 import 'engine/offline_cine_ai.dart';
 import 'models/cine_models.dart';
 import 'services/camera_hardware_bridge.dart';
+import 'services/voice_director_service.dart';
+import 'widgets/cinema_overlays.dart';
+import 'widgets/director_sheets.dart';
+import 'widgets/pro_wheel_slider.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -18,6 +22,13 @@ Future<void> main() async {
     DeviceOrientation.landscapeLeft,
     DeviceOrientation.landscapeRight,
   ]);
+  SystemChrome.setSystemUIOverlayStyle(
+    const SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.light,
+      systemNavigationBarColor: Color(0xFF0A0B0E),
+    ),
+  );
   runApp(const CineAIDirectorApp());
 }
 
@@ -30,17 +41,19 @@ class CineAIDirectorApp extends StatelessWidget {
       title: 'CineAI Director',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0A0B0E),
+        scaffoldBackgroundColor: const Color(0xFF080A0D),
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFFFFB020),
           secondary: Color(0xFF38BDF8),
-          surface: Color(0xFF14171F),
+          surface: Color(0xFF12161F),
         ),
       ),
       home: const CinemaHomeScreen(),
     );
   }
 }
+
+enum _WheelControl { none, fps, shutter, iso, wb, ev, focus, lut }
 
 class CinemaHomeScreen extends StatefulWidget {
   const CinemaHomeScreen({super.key});
@@ -49,53 +62,127 @@ class CinemaHomeScreen extends StatefulWidget {
   State<CinemaHomeScreen> createState() => _CinemaHomeScreenState();
 }
 
-class _CinemaHomeScreenState extends State<CinemaHomeScreen> {
+class _CinemaHomeScreenState extends State<CinemaHomeScreen>
+    with WidgetsBindingObserver {
   final OfflineCineAI _offlineAI = OfflineCineAI();
   final HybridAIService _hybridAI = HybridAIService();
-  final CameraHardwareBridge _hwBridge = CameraHardwareBridge();
+  final CameraHardwareBridge _hw = CameraHardwareBridge();
+  final VoiceDirectorService _voice = VoiceDirectorService();
 
-  CameraController? _cameraController;
-  List<CameraDescription> _cameras = [];
-  bool _cameraReady = false;
-  String _statusBanner = '100% Offline AI Ready — Tap SCOUT SCENE before shooting';
+  static const List<int> _isoSteps = [
+    50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200
+  ];
+  static const List<int> _shutterDenoms = [
+    24, 25, 30, 48, 50, 60, 96, 100, 120, 160, 200, 250, 320, 500, 750, 1000, 2000
+  ];
+  static const List<int> _kelvinSteps = [
+    2800, 3000, 3200, 3400, 3600, 3800, 4000, 4200, 4400, 4600, 4800, 5000,
+    5200, 5400, 5600, 5800, 6000, 6200, 6500, 6800, 7200, 7500
+  ];
+  static const List<double> _evSteps = [
+    -2.0, -1.7, -1.3, -1.0, -0.7, -0.3, 0.0, 0.3, 0.7, 1.0, 1.3, 1.7, 2.0
+  ];
 
-  // Hybrid ON/OFF state (default OFF = 100% Offline Inbuilt AI)
+  // Permissions & Hardware
+  bool _permissionsGranted = false;
+  CameraCapabilities _caps = const CameraCapabilities();
+  ProCameraSettings _settings = const ProCameraSettings(
+    manualMode: true,
+    fps: 24,
+    shutterLabel: '1/50s',
+    shutterNs: 20000000,
+    iso: 100,
+    wbMode: 'manual',
+    whiteBalanceKelvin: 5200,
+    exposureCompensationEv: -0.3,
+    lensRecommendation: '1x Main',
+    focusMode: 'AF / Peak',
+    colorProfile: 'Natural Rec.709',
+  );
+  String _activeLens = '1x';
+  String _hwStatus = 'Initializing Camera2 Pro...';
+
+  // Hybrid AI + Preferences (Offline by default!)
   bool _hybridEnabled = false;
   String _geminiApiKey = '';
   bool _india50Hz = true;
-  bool _showGrid = true;
+  bool _voiceEnabled = false;
+  DirectorLanguage _language = DirectorLanguage.english;
 
-  // Shooting state
-  ShootStyle _shootStyle = ShootStyle.cinematic24;
+  // Viewfinder Overlays
+  bool _showGrid = true;
+  bool _showAnamorphic = false;
+  bool _showZebras = true;
+  int _zebraThreshold = 232; // ~91% highlight
+  bool _showPeaking = false;
+  bool _showFaces = true;
+  bool _rgbHistogram = true;
+  _WheelControl _activeWheel = _WheelControl.none;
+
+  // Live Telemetry & Sensors
+  LiveTelemetry _telemetry = const LiveTelemetry();
+  StreamSubscription<LiveTelemetry>? _telemetrySub;
+  StreamSubscription<AccelerometerEvent>? _accelSub;
+  StreamSubscription<GyroscopeEvent>? _gyroSub;
+  double _tiltDegrees = 0.0;
+  DateTime? _lastGyroTime;
+
+  // Tap-to-Focus Reticle
+  Offset? _focusTapPoint;
+  Timer? _focusHideTimer;
+  double _basePinchZoom = 1.0;
+
+  // Live 360° Pan Scout
   bool _isScouting = false;
-  int _scoutStepIndex = 0;
-  final Map<ScoutAngle, ScoutFrame> _scoutFrames = {};
   bool _isAnalyzing = false;
+  double _scoutYawDeg = 0.0;
+  double _scoutLastSampleYaw = -999.0;
+  DateTime? _scoutStartTime;
+  final List<PanSample> _panSamples = [];
+  final List<double> _liveSectorLum = List<double>.filled(12, 110);
+  final List<int> _liveSectorCnt = List<int>.filled(12, 0);
+  Timer? _scoutTimer;
   ScenePlan? _activePlan;
 
-  // Recording state
+  // Recording
   bool _isRecording = false;
   int _recordSeconds = 0;
   Timer? _recordTimer;
 
-  // Live horizon tilt angle (degrees)
-  double _tiltDegrees = 0.0;
-  StreamSubscription<AccelerometerEvent>? _accelSub;
-
   @override
   void initState() {
     super.initState();
-    _loadPrefs();
-    _initCamera();
-    _initHorizonSensor();
+    WidgetsBinding.instance.addObserver(this);
+    _initAll();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _hw.pauseCamera();
+    } else if (state == AppLifecycleState.resumed && _permissionsGranted) {
+      _hw.resumeCamera();
+    }
+  }
+
+  Future<void> _initAll() async {
+    await _loadPrefs();
+    await _voice.init(_language);
+    _initSensors();
+    await _requestPermissionsAndBoot();
   }
 
   Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
+    final langIdx = (prefs.getInt('voice_lang') ?? 0)
+        .clamp(0, DirectorLanguage.values.length - 1);
     setState(() {
       _hybridEnabled = prefs.getBool('hybrid_enabled') ?? false;
       _geminiApiKey = prefs.getString('gemini_api_key') ?? '';
       _india50Hz = prefs.getBool('india_50hz') ?? true;
+      _voiceEnabled = prefs.getBool('voice_enabled') ?? false;
+      _language = DirectorLanguage.values[langIdx];
+      _zebraThreshold = prefs.getInt('zebra_thresh') ?? 232;
     });
   }
 
@@ -104,249 +191,532 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen> {
     await prefs.setBool('hybrid_enabled', _hybridEnabled);
     await prefs.setString('gemini_api_key', _geminiApiKey);
     await prefs.setBool('india_50hz', _india50Hz);
+    await prefs.setBool('voice_enabled', _voiceEnabled);
+    await prefs.setInt('voice_lang', _language.index);
+    await prefs.setInt('zebra_thresh', _zebraThreshold);
   }
 
-  void _initHorizonSensor() {
-    _accelSub = accelerometerEventStream().listen((event) {
-      final angle = math.atan2(event.x, event.y) * (180 / math.pi);
+  Future<void> _requestPermissionsAndBoot() async {
+    final statuses = await [Permission.camera, Permission.microphone].request();
+    final camOk = statuses[Permission.camera]?.isGranted ?? false;
+    if (!mounted) return;
+    setState(() => _permissionsGranted = camOk);
+    if (!camOk) {
+      setState(() => _hwStatus = 'Camera permission required to shoot');
+      return;
+    }
+
+    _telemetrySub?.cancel();
+    _telemetrySub = _hw.telemetryStream.listen((t) {
       if (mounted) {
+        setState(() => _telemetry = t);
+      }
+    });
+
+    final caps = await _hw.getHardwareCapabilities();
+    if (!mounted) return;
+    setState(() {
+      _caps = caps;
+      _settings = _settings.copyWith(
+        manualMode: caps.supportsManualSensor,
+        wbMode: caps.supportsManualPostProc ? 'manual' : 'auto',
+      );
+      _hwStatus = caps.supportsManualSensor
+          ? 'Camera2 ${caps.hardwareLevel} • TRUE MANUAL READY'
+          : 'Camera2 ${caps.hardwareLevel} • AUTO-AE PRO READY';
+    });
+
+    await _hw.resumeCamera();
+    await _syncAnalysisConfig();
+    await _applyCurrentSettings();
+  }
+
+  void _initSensors() {
+    _accelSub = accelerometerEventStream().listen((e) {
+      final angle = math.atan2(e.x, e.y) * (180.0 / math.pi);
+      if (mounted && (angle - _tiltDegrees).abs() > 0.35) {
         setState(() => _tiltDegrees = angle.clamp(-45.0, 45.0));
       }
     });
-  }
 
-  Future<void> _initCamera() async {
-    await [Permission.camera, Permission.microphone].request();
-    try {
-      _cameras = await availableCameras();
-      if (_cameras.isEmpty) {
-        setState(() => _statusBanner = 'No camera detected on this device');
+    _gyroSub = gyroscopeEventStream().listen((e) {
+      final now = DateTime.now();
+      if (_lastGyroTime == null) {
+        _lastGyroTime = now;
         return;
       }
-      final backCam = _cameras.firstWhere(
-        (c) => c.lensDirection == CameraLensDirection.back,
-        orElse: () => _cameras.first,
-      );
-      _cameraController = CameraController(
-        backCam,
-        ResolutionPreset.high,
-        enableAudio: true,
-        imageFormatGroup: ImageFormatGroup.jpeg,
-      );
-      await _cameraController!.initialize();
-      if (mounted) {
-        setState(() => _cameraReady = true);
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() => _statusBanner = 'Camera init failed: $e');
-      }
-    }
-  }
+      final dt = now.difference(_lastGyroTime!).inMicroseconds / 1000000.0;
+      _lastGyroTime = now;
+      if (!_isScouting || dt <= 0 || dt > 0.25) return;
 
-  @override
-  void dispose() {
-    _recordTimer?.cancel();
-    _accelSub?.cancel();
-    _cameraController?.dispose();
-    super.dispose();
-  }
-
-  void _startScoutWizard() async {
-    await _hwBridge.unlockAuto(_cameraController);
-    setState(() {
-      _isScouting = true;
-      _scoutStepIndex = 0;
-      _scoutFrames.clear();
-      _statusBanner = 'Scout Step 1/4: ${ScoutAngle.values[0].title}';
+      // Dominant horizontal pan axis across portrait/landscape
+      final rotRate = math.max(e.y.abs(), e.x.abs());
+      if (rotRate < 0.08) return; // Ignore sensor noise floor
+      final deltaDeg = rotRate * dt * (180.0 / math.pi);
+      setState(() {
+        _scoutYawDeg = (_scoutYawDeg + deltaDeg).clamp(0.0, 360.0);
+      });
+      if ((_scoutYawDeg - _scoutLastSampleYaw).abs() >= 24.0) {
+        _capturePanSample(_scoutYawDeg);
+      }
     });
   }
 
-  Future<void> _captureScoutStep() async {
-    if (_cameraController == null || !_cameraController!.value.isInitialized) {
-      return;
-    }
-    try {
-      final xFile = await _cameraController!.takePicture();
-      final bytes = await xFile.readAsBytes();
-      final currentAngle = ScoutAngle.values[_scoutStepIndex];
-      _scoutFrames[currentAngle] = ScoutFrame(
-        angle: currentAngle,
-        jpegBytes: bytes,
-      );
+  Future<void> _syncAnalysisConfig() async {
+    await _hw.setAnalysisConfig(
+      zebras: _showZebras,
+      peaking: _showPeaking || _settings.afMode == 'manual',
+      faceDetection: _showFaces,
+    );
+  }
 
-      if (_scoutStepIndex < ScoutAngle.values.length - 1) {
-        setState(() {
-          _scoutStepIndex++;
-          _statusBanner =
-              'Scout Step ${_scoutStepIndex + 1}/4: ${ScoutAngle.values[_scoutStepIndex].title}';
-        });
-      } else {
-        setState(() {
-          _isScouting = false;
-          _isAnalyzing = true;
-          _statusBanner = _hybridEnabled
-              ? 'Analyzing surroundings (Offline Sensor + Hybrid AI)...'
-              : 'Analyzing surroundings (100% Offline Inbuilt AI)...';
-        });
-        await _runAIAnalysis();
-      }
-    } catch (e) {
-      setState(() => _statusBanner = 'Capture error: $e');
+  Future<void> _applyCurrentSettings() async {
+    final msg = await _hw.applySettings(_settings);
+    if (mounted) {
+      setState(() => _hwStatus = msg);
     }
   }
 
-  Future<void> _runAIAnalysis() async {
-    // Step 1: Always run 100% Offline Inbuilt AI first (<80ms, zero internet)
-    final offlinePlan = _offlineAI.buildOfflinePlan(
-      scoutFrames: _scoutFrames,
-      style: _shootStyle,
+  // --- LIVE 360° PAN SCOUT ---
+  void _start360Scout() {
+    if (_isRecording) return;
+    HapticFeedback.mediumImpact();
+    _panSamples.clear();
+    for (int i = 0; i < 12; i++) {
+      _liveSectorLum[i] = 110;
+      _liveSectorCnt[i] = 0;
+    }
+    setState(() {
+      _activeWheel = _WheelControl.none;
+      _isScouting = true;
+      _scoutYawDeg = 0.0;
+      _scoutLastSampleYaw = -999.0;
+      _scoutStartTime = DateTime.now();
+      _hwStatus = 'Slowly pan phone 360° around your location...';
+    });
+    if (_voiceEnabled) {
+      _voice.speak('Slowly rotate in a circle to scan your surroundings',
+          force: true);
+    }
+
+    // Grab initial sample right away
+    _capturePanSample(0.0);
+
+    // Fallback timed auto-sampler (also advances if phone lacks gyroscope)
+    _scoutTimer?.cancel();
+    _scoutTimer = Timer.periodic(const Duration(milliseconds: 450), (_) {
+      if (!_isScouting || !mounted) return;
+      final elapsed =
+          DateTime.now().difference(_scoutStartTime!).inMilliseconds / 1000.0;
+      if (_scoutYawDeg < 10 && elapsed > 0.8) {
+        setState(() {
+          _scoutYawDeg = (elapsed * 55.0).clamp(0.0, 360.0);
+        });
+      }
+      if ((_scoutYawDeg - _scoutLastSampleYaw).abs() >= 22.0) {
+        _capturePanSample(_scoutYawDeg);
+      }
+      if (_scoutYawDeg >= 330.0 || elapsed >= 7.5 || _panSamples.length >= 14) {
+        _finish360Scout();
+      }
+    });
+  }
+
+  Future<void> _capturePanSample(double yaw) async {
+    _scoutLastSampleYaw = yaw;
+    final jpeg = await _hw.captureScoutFrame(maxWidth: 640, quality: 75);
+    final metrics = _telemetry.toFrameMetrics();
+    final faceCount = _telemetry.faces.length;
+    final faceLum =
+        faceCount > 0 ? _telemetry.faces.first.faceLum : -1.0;
+
+    final sector = (((yaw % 360) + 360) % 360 ~/ 30).clamp(0, 11);
+    _liveSectorCnt[sector]++;
+    _liveSectorLum[sector] =
+        ((_liveSectorLum[sector] * (_liveSectorCnt[sector] - 1)) +
+                metrics.avgLuminance) /
+            _liveSectorCnt[sector];
+
+    _panSamples.add(PanSample(
+      yawDeg: yaw,
+      metrics: metrics,
+      jpegBytes: jpeg,
+      faceCount: faceCount,
+      primaryFaceLum: faceLum,
+    ));
+  }
+
+  Future<void> _finish360Scout() async {
+    _scoutTimer?.cancel();
+    if (!_isScouting) return;
+    HapticFeedback.heavyImpact();
+    setState(() {
+      _isScouting = false;
+      _isAnalyzing = true;
+      _hwStatus = _hybridEnabled
+          ? 'Building plan (Offline ML + Hybrid Gemini Vision)...'
+          : 'Building plan (100% Offline ML + 360° Sensor)...';
+    });
+
+    final style = ShootStyle.values.firstWhere(
+      (s) => s.fps == _settings.fps,
+      orElse: () => ShootStyle.cinematic24,
+    );
+
+    final offlinePlan = _offlineAI.buildPlanFrom360Scout(
+      samples: List<PanSample>.from(_panSamples),
+      style: style,
+      capabilities: _caps,
       india50HzGrid: _india50Hz,
+      language: _language,
+      preferredLut: _settings.lut,
+      recordQuality: _settings.recordQuality,
     );
 
     ScenePlan finalPlan = offlinePlan;
-
-    // Step 2: If Hybrid toggle is ON and API key is set, boost with Gemini Vision
     if (_hybridEnabled && _geminiApiKey.trim().isNotEmpty) {
-      final hybridPlan = await _hybridAI.enhanceWithCloudVision(
+      final hybrid = await _hybridAI.enhanceWithCloudVision(
         apiKey: _geminiApiKey,
-        scoutFrames: _scoutFrames,
+        panSamples: _panSamples,
         offlineBaseline: offlinePlan,
       );
-      if (hybridPlan != null) {
-        finalPlan = hybridPlan;
+      if (hybrid != null) {
+        finalPlan = hybrid;
       }
     }
 
-    // Step 3: Automatically apply Pro Camera Settings to hardware
-    final hwMsg = await _hwBridge.applySettings(
-      controller: _cameraController,
-      settings: finalPlan.settings,
-    );
-
-    if (!mounted) return;
     setState(() {
+      _settings = finalPlan.settings;
       _activePlan = finalPlan;
       _isAnalyzing = false;
-      _statusBanner = hwMsg;
     });
+    await _applyCurrentSettings();
 
-    _showDirectorPlanSheet(finalPlan);
+    if (_voiceEnabled && finalPlan.voiceSummary.isNotEmpty) {
+      _voice.speak(finalPlan.voiceSummary, force: true);
+    }
+
+    if (!mounted) return;
+    showDirectorPlanSheet(
+      context: context,
+      plan: finalPlan,
+      onSpeakPlan: () => _voice.speak(finalPlan.voiceSummary, force: true),
+    );
   }
 
+  void _cancelScout() {
+    _scoutTimer?.cancel();
+    setState(() {
+      _isScouting = false;
+      _hwStatus = 'Scout cancelled';
+    });
+  }
+
+  // --- RECORDING ---
   Future<void> _toggleRecording() async {
-    if (_cameraController == null || !_cameraController!.value.isInitialized) {
-      return;
-    }
+    HapticFeedback.mediumImpact();
     if (_isRecording) {
-      final file = await _cameraController!.stopVideoRecording();
       _recordTimer?.cancel();
+      final res = await _hw.stopRecording();
+      final name = (res['name'] ?? 'clip.mp4').toString();
       setState(() {
         _isRecording = false;
         _recordSeconds = 0;
-        _statusBanner = 'Saved cinema clip: ${file.name}';
+        _hwStatus = res['ok'] == true
+            ? 'Saved to Gallery: $name'
+            : 'Stop warning: ${res['error'] ?? 'check clip'}';
       });
     } else {
-      await _cameraController!.startVideoRecording();
-      setState(() {
-        _isRecording = true;
-        _recordSeconds = 0;
-      });
-      _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (mounted) setState(() => _recordSeconds++);
-      });
+      final res = await _hw.startRecording(
+        quality: _settings.recordQuality,
+        fps: _settings.fps,
+      );
+      if (res['ok'] == true) {
+        setState(() {
+          _isRecording = true;
+          _recordSeconds = 0;
+          _activeWheel = _WheelControl.none;
+        });
+        _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+          if (mounted) setState(() => _recordSeconds++);
+        });
+      } else {
+        setState(() => _hwStatus = 'REC failed: ${res['error'] ?? 'unknown'}');
+      }
     }
   }
 
-  void _openHybridSettingsSheet() {
-    final keyController = TextEditingController(text: _geminiApiKey);
+  // --- LENS / FOCUS / ZOOM ---
+  Future<void> _switchLens(String role) async {
+    HapticFeedback.selectionClick();
+    final res = await _hw.switchLens(role);
+    if (res['ok'] == true) {
+      setState(() {
+        _activeLens = role;
+        _settings = _settings.copyWith(
+          zoomRatio: (res['zoom'] as num?)?.toDouble() ?? 1.0,
+        );
+      });
+      await _applyCurrentSettings();
+    } else if (res['reason'] != null) {
+      setState(() => _hwStatus = res['reason'].toString());
+    }
+  }
+
+  Future<void> _handleTapToFocus(TapUpDetails details, BoxConstraints box) async {
+    final nx = (details.localPosition.dx / box.maxWidth).clamp(0.05, 0.95);
+    final ny = (details.localPosition.dy / box.maxHeight).clamp(0.05, 0.95);
+    setState(() {
+      _focusTapPoint = Offset(nx, ny);
+      _settings = _settings.copyWith(afMode: 'auto');
+    });
+    await _hw.setFocusPoint(nx, ny);
+    _focusHideTimer?.cancel();
+    _focusHideTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _focusTapPoint = null);
+    });
+  }
+
+  void _toggleHybridQuick() {
+    HapticFeedback.selectionClick();
+    final next = !_hybridEnabled;
+    setState(() {
+      _hybridEnabled = next;
+      _hwStatus = next
+          ? (_geminiApiKey.trim().isEmpty
+              ? 'HYBRID ON — Add free Gemini key in Settings for cloud boost'
+              : 'HYBRID AI ON — Offline ML + Gemini Vision')
+          : '100% OFFLINE AI — Zero internet mode';
+    });
+    _savePrefs();
+    if (next && _geminiApiKey.trim().isEmpty) {
+      _openSettingsSheet();
+    }
+  }
+
+  Future<void> _openClipsSheet() async {
+    final clips = await _hw.getLastClips();
+    if (!mounted) return;
+    showClipsSheet(context: context, clips: clips);
+  }
+
+  void _openSettingsSheet() {
+    final keyCtrl = TextEditingController(text: _geminiApiKey);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF14171F),
+      backgroundColor: const Color(0xFF10131A),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
       builder: (ctx) {
         return StatefulBuilder(
-          builder: (ctx, setModalState) {
+          builder: (ctx, setModal) {
             return Padding(
               padding: EdgeInsets.only(
                 left: 20,
                 right: 20,
-                top: 20,
+                top: 18,
                 bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'AI Engine & Cinema Settings',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 12),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Hybrid Cloud AI Boost'),
-                    subtitle: Text(
-                      _hybridEnabled
-                          ? 'ON — Offline Sensor + Free Gemini Vision coaching (auto-falls back offline)'
-                          : 'OFF — 100% Offline Inbuilt AI only (zero internet)',
-                      style: const TextStyle(fontSize: 12, color: Colors.white70),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'CineAI Pro Settings',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                     ),
-                    value: _hybridEnabled,
-                    activeColor: const Color(0xFFFFB020),
-                    onChanged: (v) {
-                      setModalState(() => _hybridEnabled = v);
-                      setState(() => _hybridEnabled = v);
-                      _savePrefs();
-                    },
-                  ),
-                  if (_hybridEnabled) ...[
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: keyController,
-                      obscureText: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Optional Free Gemini API Key (Google AI Studio)',
-                        hintText: 'AIza...',
-                        border: OutlineInputBorder(),
-                        isDense: true,
+                    const SizedBox(height: 10),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Hybrid Cloud AI (Gemini 2.5 Flash)'),
+                      subtitle: Text(
+                        _hybridEnabled
+                            ? 'ON — Boosts offline ML with cloud vision Coaching'
+                            : 'OFF — 100% Offline Inbuilt AI only',
+                        style:
+                            const TextStyle(fontSize: 12, color: Colors.white60),
                       ),
-                      onChanged: (val) {
-                        _geminiApiKey = val.trim();
+                      value: _hybridEnabled,
+                      activeColor: const Color(0xFF38BDF8),
+                      onChanged: (v) {
+                        setModal(() => _hybridEnabled = v);
+                        setState(() => _hybridEnabled = v);
                         _savePrefs();
                       },
                     ),
-                    const SizedBox(height: 8),
-                  ],
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('50Hz Anti-Flicker (India Indoor LEDs)'),
-                    subtitle: const Text(
-                      'Locks shutter to 1/50s or 1/100s indoors so tube lights never flicker',
-                      style: TextStyle(fontSize: 12, color: Colors.white70),
+                    if (_hybridEnabled) ...[
+                      TextField(
+                        controller: keyCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Free Gemini API Key (Google AI Studio)',
+                          hintText: 'AIza...',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        onChanged: (v) {
+                          _geminiApiKey = v.trim();
+                          _savePrefs();
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('50Hz Anti-Flicker (India LEDs)'),
+                      subtitle: const Text(
+                        'Locks 1/50s or 1/100s indoors to stop tube-light bands',
+                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                      ),
+                      value: _india50Hz,
+                      activeColor: const Color(0xFFFFB020),
+                      onChanged: (v) {
+                        setModal(() => _india50Hz = v);
+                        setState(() {
+                          _india50Hz = v;
+                          _settings = _settings.copyWith(antiFlicker50Hz: v);
+                        });
+                        _savePrefs();
+                        _applyCurrentSettings();
+                      },
                     ),
-                    value: _india50Hz,
-                    activeColor: const Color(0xFFFFB020),
-                    onChanged: (v) {
-                      setModalState(() => _india50Hz = v);
-                      setState(() => _india50Hz = v);
-                      _savePrefs();
-                    },
-                  ),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Rule-of-Thirds Grid & Horizon Level'),
-                    value: _showGrid,
-                    activeColor: const Color(0xFFFFB020),
-                    onChanged: (v) {
-                      setModalState(() => _showGrid = v);
-                      setState(() => _showGrid = v);
-                    },
-                  ),
-                ],
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Spoken Voice Director (Offline TTS)'),
+                      subtitle: const Text(
+                        'Speaks shot setup & direction hands-free',
+                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                      ),
+                      value: _voiceEnabled,
+                      activeColor: const Color(0xFFFFB020),
+                      onChanged: (v) {
+                        setModal(() => _voiceEnabled = v);
+                        setState(() => _voiceEnabled = v);
+                        _savePrefs();
+                      },
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('Voice Language',
+                            style: TextStyle(fontSize: 14)),
+                        DropdownButton<DirectorLanguage>(
+                          value: _language,
+                          dropdownColor: const Color(0xFF171C26),
+                          items: DirectorLanguage.values
+                              .map((l) => DropdownMenuItem(
+                                    value: l,
+                                    child: Text(l.label,
+                                        style: const TextStyle(fontSize: 13)),
+                                  ))
+                              .toList(),
+                          onChanged: (val) {
+                            if (val == null) return;
+                            setModal(() => _language = val);
+                            setState(() => _language = val);
+                            _voice.setLanguage(val);
+                            _savePrefs();
+                          },
+                        ),
+                      ],
+                    ),
+                    const Divider(color: Colors.white12, height: 20),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('Video Resolution',
+                            style: TextStyle(fontSize: 14)),
+                        SegmentedButton<String>(
+                          segments: [
+                            const ButtonSegment(
+                                value: '1080p', label: Text('1080p')),
+                            ButtonSegment(
+                              value: '4k',
+                              enabled: _caps.supports4k,
+                              label: const Text('4K'),
+                            ),
+                          ],
+                          selected: {_settings.recordQuality},
+                          onSelectionChanged: (sel) {
+                            setModal(() => _settings =
+                                _settings.copyWith(recordQuality: sel.first));
+                            setState(() {});
+                            _applyCurrentSettings();
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('2.39:1 CinemaScope Frame Guide'),
+                      value: _showAnamorphic,
+                      activeColor: const Color(0xFFFFB020),
+                      onChanged: (v) {
+                        setModal(() => _showAnamorphic = v);
+                        setState(() => _showAnamorphic = v);
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('OIS / EIS Stabilization'),
+                      value: _settings.stabilizationOn,
+                      activeColor: const Color(0xFFFFB020),
+                      onChanged: (v) {
+                        setModal(() => _settings =
+                            _settings.copyWith(stabilizationOn: v));
+                        setState(() {});
+                        _applyCurrentSettings();
+                      },
+                    ),
+                    Row(
+                      children: [
+                        const Text('Zebra Level',
+                            style: TextStyle(fontSize: 13)),
+                        Expanded(
+                          child: Slider(
+                            min: 215,
+                            max: 248,
+                            divisions: 33,
+                            value: _zebraThreshold.toDouble(),
+                            activeColor: const Color(0xFFFFB020),
+                            onChanged: (v) {
+                              setModal(() => _zebraThreshold = v.round());
+                              setState(() => _zebraThreshold = v.round());
+                              _savePrefs();
+                            },
+                          ),
+                        ),
+                        Text(
+                          '${((_zebraThreshold / 255.0) * 100).round()}%',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    // Hardware Capability Diagnostics Card
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF171C26),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Text(
+                        'Camera2 Level: ${_caps.hardwareLevel}  •  Manual Sensor: ${_caps.supportsManualSensor ? "YES" : "NO"}\n'
+                        'Manual WB Gains: ${_caps.supportsManualPostProc ? "YES" : "NO"}  •  ISO: ${_caps.minIso}–${_caps.maxIso}\n'
+                        'FPS: ${_caps.supportedFps.join("/")}  •  4K: ${_caps.supports4k ? "YES" : "NO"}  •  Lenses: ${_caps.lenses.length}',
+                        style: const TextStyle(
+                            fontSize: 11, color: Colors.white70, height: 1.45),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             );
           },
@@ -355,527 +725,911 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen> {
     );
   }
 
-  void _showDirectorPlanSheet(ScenePlan plan) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF12151D),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) {
-        return DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.72,
-          minChildSize: 0.45,
-          maxChildSize: 0.92,
-          builder: (_, scrollCtrl) {
-            return ListView(
-              controller: scrollCtrl,
-              padding: const EdgeInsets.all(20),
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFFFB020).withOpacity(0.18),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        plan.engineUsed,
-                        style: const TextStyle(
-                          color: Color(0xFFFFB020),
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      'Cinema Score: ${plan.cinemaScore}/100',
-                      style: const TextStyle(
-                        color: Color(0xFF4ADE80),
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  plan.sceneType,
-                  style: const TextStyle(
-                      fontSize: 20, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  plan.headlineAdvice,
-                  style: const TextStyle(fontSize: 14, color: Colors.white70),
-                ),
-                const SizedBox(height: 16),
-                // Auto-Applied Camera Settings Grid
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1B202C),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: Colors.white12),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'AUTO-APPLIED PRO CAMERA SETTINGS',
-                        style: TextStyle(
-                          fontSize: 11,
-                          letterSpacing: 1.1,
-                          color: Color(0xFFFFB020),
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 12,
-                        runSpacing: 10,
-                        children: [
-                          _settingChip('FPS', '${plan.settings.fps}'),
-                          _settingChip('SHUTTER', plan.settings.shutterLabel),
-                          _settingChip('ISO', '${plan.settings.iso}'),
-                          _settingChip('WB', '${plan.settings.whiteBalanceKelvin}K'),
-                          _settingChip(
-                              'EV', '${plan.settings.exposureCompensationEv}'),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        'Lens: ${plan.settings.lensRecommendation}',
-                        style:
-                            const TextStyle(fontSize: 12, color: Colors.white70),
-                      ),
-                      Text(
-                        'Look: ${plan.settings.colorProfile}',
-                        style:
-                            const TextStyle(fontSize: 12, color: Colors.white70),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 18),
-                const Text(
-                  'DIRECTOR TRICKS — WHERE & HOW TO SHOOT',
-                  style: TextStyle(
-                    fontSize: 12,
-                    letterSpacing: 1.1,
-                    color: Color(0xFF38BDF8),
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                ...plan.tricks.map((t) => Container(
-                      margin: const EdgeInsets.only(bottom: 10),
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF171B24),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white10),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            t.category.toUpperCase(),
-                            style: const TextStyle(
-                              fontSize: 10,
-                              color: Color(0xFFFFB020),
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            t.title,
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            t.detail,
-                            style: const TextStyle(
-                                fontSize: 13, color: Colors.white70, height: 1.35),
-                          ),
-                        ],
-                      ),
-                    )),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFFFFB020),
-                      foregroundColor: Colors.black,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    onPressed: () => Navigator.pop(ctx),
-                    icon: const Icon(Icons.videocam),
-                    label: const Text(
-                      'GOT IT — START SHOOTING',
-                      style: TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                  ),
-                ),
-              ],
-            );
+  Widget _buildActiveWheel() {
+    switch (_activeWheel) {
+      case _WheelControl.fps:
+        final fpsList = _caps.supportedFps.isNotEmpty
+            ? _caps.supportedFps
+            : [24, 30, 60];
+        final idx = fpsList.indexOf(_settings.fps).clamp(0, fpsList.length - 1);
+        return ProWheelSlider(
+          label: 'FPS',
+          displayValue: '${_settings.fps} fps',
+          stepLabels: fpsList.map((f) => '$f').toList(),
+          selectedIndex: idx,
+          onChanged: (i) {
+            final fps = fpsList[i];
+            final shutterDenom = _india50Hz ? (fps >= 50 ? 100 : 50) : fps * 2;
+            setState(() {
+              _settings = _settings.copyWith(
+                fps: fps,
+                shutterLabel: '1/${shutterDenom}s',
+                shutterNs: (1000000000 / shutterDenom).round(),
+              );
+            });
+            _applyCurrentSettings();
           },
+          onClose: () => setState(() => _activeWheel = _WheelControl.none),
         );
-      },
-    );
+
+      case _WheelControl.shutter:
+        final curDenom = _settings.shutterNs > 0
+            ? (1000000000 / _settings.shutterNs).round()
+            : 50;
+        final idx = _closestIndex(_shutterDenoms, curDenom);
+        return ProWheelSlider(
+          label: 'SHUTTER',
+          displayValue: _settings.shutterLabel,
+          stepLabels: _shutterDenoms.map((d) => '1/$d').toList(),
+          selectedIndex: idx,
+          isAuto: !_settings.manualMode,
+          onToggleAuto: () {
+            setState(() => _settings =
+                _settings.copyWith(manualMode: !_settings.manualMode));
+            _applyCurrentSettings();
+          },
+          onChanged: (i) {
+            final d = _shutterDenoms[i];
+            setState(() {
+              _settings = _settings.copyWith(
+                manualMode: true,
+                shutterLabel: '1/${d}s',
+                shutterNs: (1000000000 / d).round(),
+              );
+            });
+            _applyCurrentSettings();
+          },
+          onClose: () => setState(() => _activeWheel = _WheelControl.none),
+        );
+
+      case _WheelControl.iso:
+        final allowed = _isoSteps
+            .where((v) => v >= _caps.minIso && v <= _caps.maxIso)
+            .toList();
+        final list = allowed.isNotEmpty ? allowed : _isoSteps;
+        final idx = _closestIndex(list, _settings.iso);
+        return ProWheelSlider(
+          label: 'ISO',
+          displayValue: 'ISO ${_settings.iso}',
+          stepLabels: list.map((v) => '$v').toList(),
+          selectedIndex: idx,
+          isAuto: !_settings.manualMode,
+          onToggleAuto: () {
+            setState(() => _settings =
+                _settings.copyWith(manualMode: !_settings.manualMode));
+            _applyCurrentSettings();
+          },
+          onChanged: (i) {
+            setState(() => _settings =
+                _settings.copyWith(manualMode: true, iso: list[i]));
+            _applyCurrentSettings();
+          },
+          onClose: () => setState(() => _activeWheel = _WheelControl.none),
+        );
+
+      case _WheelControl.wb:
+        final idx = _closestIndex(_kelvinSteps, _settings.whiteBalanceKelvin);
+        return ProWheelSlider(
+          label: 'WB KELVIN',
+          displayValue: _settings.wbMode == 'auto'
+              ? 'AWB'
+              : '${_settings.whiteBalanceKelvin}K',
+          stepLabels: _kelvinSteps.map((k) => '${k}K').toList(),
+          selectedIndex: idx,
+          isAuto: _settings.wbMode == 'auto',
+          onToggleAuto: () {
+            setState(() => _settings = _settings.copyWith(
+                  wbMode: _settings.wbMode == 'auto' ? 'manual' : 'auto',
+                ));
+            _applyCurrentSettings();
+          },
+          onChanged: (i) {
+            setState(() => _settings = _settings.copyWith(
+                  wbMode: 'manual',
+                  whiteBalanceKelvin: _kelvinSteps[i],
+                ));
+            _applyCurrentSettings();
+          },
+          onClose: () => setState(() => _activeWheel = _WheelControl.none),
+        );
+
+      case _WheelControl.ev:
+        int idx = 6;
+        double best = 999;
+        for (int i = 0; i < _evSteps.length; i++) {
+          final d = (_evSteps[i] - _settings.exposureCompensationEv).abs();
+          if (d < best) {
+            best = d;
+            idx = i;
+          }
+        }
+        return ProWheelSlider(
+          label: 'EV BIAS',
+          displayValue:
+              '${_settings.exposureCompensationEv >= 0 ? "+" : ""}${_settings.exposureCompensationEv.toStringAsFixed(1)} EV',
+          stepLabels: _evSteps
+              .map((v) => v == 0 ? '0' : (v > 0 ? '+$v' : '$v'))
+              .toList(),
+          selectedIndex: idx,
+          isAuto: !_settings.manualMode,
+          onToggleAuto: () {
+            setState(() => _settings =
+                _settings.copyWith(manualMode: !_settings.manualMode));
+            _applyCurrentSettings();
+          },
+          onChanged: (i) {
+            setState(() => _settings = _settings.copyWith(
+                  manualMode: false,
+                  exposureCompensationEv: _evSteps[i],
+                ));
+            _applyCurrentSettings();
+          },
+          onClose: () => setState(() => _activeWheel = _WheelControl.none),
+        );
+
+      case _WheelControl.focus:
+        final steps = List<String>.generate(
+            21, (i) => i == 0 ? '∞' : (i == 20 ? 'MAC' : '${(i * 5)}%'));
+        final idx = (_settings.focusDistance * 20).round().clamp(0, 20);
+        return ProWheelSlider(
+          label: 'FOCUS',
+          displayValue: _settings.afMode == 'manual'
+              ? 'MF ${(_settings.focusDistance * 100).round()}%'
+              : 'AF-C',
+          stepLabels: steps,
+          selectedIndex: idx,
+          isAuto: _settings.afMode != 'manual',
+          onToggleAuto: () {
+            setState(() {
+              _settings = _settings.copyWith(
+                afMode: _settings.afMode == 'manual' ? 'auto' : 'manual',
+              );
+              if (_settings.afMode == 'manual') _showPeaking = true;
+            });
+            _syncAnalysisConfig();
+            _applyCurrentSettings();
+          },
+          onChanged: (i) {
+            setState(() {
+              _settings = _settings.copyWith(
+                afMode: 'manual',
+                focusDistance: i / 20.0,
+              );
+              _showPeaking = true;
+            });
+            _syncAnalysisConfig();
+            _applyCurrentSettings();
+          },
+          onClose: () => setState(() => _activeWheel = _WheelControl.none),
+        );
+
+      case _WheelControl.lut:
+        return Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0E1117).withOpacity(0.92),
+            borderRadius: BorderRadius.circular(14),
+            border:
+                Border.all(color: const Color(0xFFFFB020).withOpacity(0.45)),
+          ),
+          child: Row(
+            children: [
+              const Text(
+                'LUT',
+                style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFFFFB020)),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: CineLut.values.map((lut) {
+                      final active = _settings.lut == lut;
+                      return GestureDetector(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() => _settings = _settings.copyWith(lut: lut));
+                        },
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 6),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: active
+                                ? const Color(0xFFFFB020)
+                                : const Color(0xFF1B202C),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            lut.fullName,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                              color: active ? Colors.black : Colors.white,
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ),
+              GestureDetector(
+                onTap: () => setState(() => _activeWheel = _WheelControl.none),
+                child: const Padding(
+                  padding: EdgeInsets.only(left: 4),
+                  child: Icon(Icons.close, size: 18, color: Colors.white54),
+                ),
+              ),
+            ],
+          ),
+        );
+
+      case _WheelControl.none:
+        return const SizedBox.shrink();
+    }
   }
 
-  Widget _settingChip(String label, String value) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.black45,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        children: [
-          Text(label,
-              style: const TextStyle(fontSize: 10, color: Colors.white54)),
-          Text(value,
-              style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white)),
-        ],
-      ),
-    );
+  int _closestIndex(List<int> list, int value) {
+    int bestIdx = 0;
+    int bestDiff = 999999;
+    for (int i = 0; i < list.length; i++) {
+      final d = (list[i] - value).abs();
+      if (d < bestDiff) {
+        bestDiff = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _recordTimer?.cancel();
+    _scoutTimer?.cancel();
+    _focusHideTimer?.cancel();
+    _telemetrySub?.cancel();
+    _accelSub?.cancel();
+    _gyroSub?.cancel();
+    _voice.stop();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final bool isLevel = _tiltDegrees.abs() < 2.0;
+    final cues = _offlineAI.computeLiveArCues(
+      telemetry: _telemetry,
+      tiltDegrees: _tiltDegrees,
+      manualMode: _settings.manualMode,
+      hasZebras: _showZebras,
+    );
+    final topCue = cues.first;
 
     return Scaffold(
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // 1. Live Camera Viewfinder
-          if (_cameraReady && _cameraController != null)
-            CameraPreview(_cameraController!)
-          else
-            const Center(
-              child: CircularProgressIndicator(color: Color(0xFFFFB020)),
-            ),
-
-          // 2. Rule of Thirds Grid + Horizon Spirit Level
-          if (_showGrid)
-            IgnorePointer(
-              child: CustomPaint(
-                painter: _CinemaGridPainter(
-                  tiltDegrees: _tiltDegrees,
-                  isLevel: isLevel,
-                ),
-              ),
-            ),
-
-          // 3. Top Pro HUD Bar
-          SafeArea(
-            child: Column(
-              children: [
-                Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: Row(
-                    children: [
-                      // Hybrid ON/OFF Pill
-                      GestureDetector(
-                        onTap: _openHybridSettingsSheet,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: _hybridEnabled
-                                ? const Color(0xFF0EA5E9).withOpacity(0.85)
-                                : Colors.black.withOpacity(0.7),
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(
-                              color: _hybridEnabled
-                                  ? const Color(0xFF38BDF8)
-                                  : const Color(0xFFFFB020),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                _hybridEnabled
-                                    ? Icons.cloud_done
-                                    : Icons.offline_bolt,
-                                size: 15,
-                                color: Colors.white,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                _hybridEnabled
-                                    ? 'HYBRID: ON'
-                                    : 'OFFLINE AI',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      // Shoot Style Dropdown Pill
-                      Expanded(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withOpacity(0.65),
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: DropdownButtonHideUnderline(
-                            child: DropdownButton<ShootStyle>(
-                              value: _shootStyle,
-                              isExpanded: true,
-                              dropdownColor: const Color(0xFF14171F),
-                              style: const TextStyle(
-                                  fontSize: 12, color: Colors.white),
-                              items: ShootStyle.values
-                                  .map((s) => DropdownMenuItem(
-                                        value: s,
-                                        child: Text(s.label,
-                                            overflow: TextOverflow.ellipsis),
-                                      ))
-                                  .toList(),
-                              onChanged: (val) {
-                                if (val != null) {
-                                  setState(() => _shootStyle = val);
-                                }
-                              },
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        style: IconButton.styleFrom(
-                          backgroundColor: Colors.black.withOpacity(0.65),
-                        ),
-                        onPressed: _openHybridSettingsSheet,
-                        icon: const Icon(Icons.tune, color: Colors.white),
-                      ),
-                    ],
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              // Layer 0: Native Android Camera2 Pro PlatformView with Live GPU LUT Preview
+              if (_permissionsGranted &&
+                  defaultTargetPlatform == TargetPlatform.android)
+                GestureDetector(
+                  onTapUp: (d) => _handleTapToFocus(d, constraints),
+                  onScaleStart: (_) => _basePinchZoom = _settings.zoomRatio,
+                  onScaleUpdate: (d) {
+                    if ((d.scale - 1.0).abs() > 0.04) {
+                      final next = (_basePinchZoom * d.scale).clamp(
+                          _caps.minZoom, _caps.maxZoom.clamp(1.0, 8.0));
+                      setState(() =>
+                          _settings = _settings.copyWith(zoomRatio: next));
+                      _hw.setZoom(next);
+                    }
+                  },
+                  child: ColorFiltered(
+                    colorFilter: ColorFilter.matrix(_settings.lut.matrix),
+                    child: const AndroidView(
+                      viewType: CameraHardwareBridge.viewType,
+                      creationParamsCodec: StandardMessageCodec(),
+                    ),
                   ),
-                ),
-
-                // Status Banner
+                )
+              else if (!_permissionsGranted)
                 Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 14),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.68),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    _isRecording
-                        ? 'REC  ${(_recordSeconds ~/ 60).toString().padLeft(2, '0')}:${(_recordSeconds % 60).toString().padLeft(2, '0')}'
-                        : _statusBanner,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: _isRecording
-                          ? Colors.redAccent
-                          : const Color(0xFFFFB020),
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-
-                const Spacer(),
-
-                // 4. Pre-Shot Surroundings Scout Wizard Overlay
-                if (_isScouting)
-                  Container(
-                    margin: const EdgeInsets.all(16),
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF14171F).withOpacity(0.92),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: const Color(0xFFFFB020)),
-                    ),
+                  color: const Color(0xFF0A0C12),
+                  child: Center(
                     child: Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
-                          'SURROUNDINGS SCOUT (${_scoutStepIndex + 1}/4): ${ScoutAngle.values[_scoutStepIndex].title.toUpperCase()}',
-                          style: const TextStyle(
-                            color: Color(0xFFFFB020),
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          ScoutAngle.values[_scoutStepIndex].instruction,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: 13),
+                        const Icon(Icons.videocam_off,
+                            size: 48, color: Color(0xFFFFB020)),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Camera & Mic permissions required',
+                          style: TextStyle(fontSize: 16),
                         ),
                         const SizedBox(height: 12),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            TextButton(
-                              onPressed: () =>
-                                  setState(() => _isScouting = false),
-                              child: const Text('Cancel'),
-                            ),
-                            const SizedBox(width: 12),
-                            ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: const Color(0xFFFFB020),
-                                foregroundColor: Colors.black,
-                              ),
-                              onPressed: _captureScoutStep,
-                              icon: const Icon(Icons.camera_alt),
-                              label: Text(
-                                _scoutStepIndex == 3
-                                    ? 'Scan & Build Plan'
-                                    : 'Capture View ${_scoutStepIndex + 1}',
-                              ),
-                            ),
-                          ],
+                        ElevatedButton(
+                          onPressed: _requestPermissionsAndBoot,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFFFB020),
+                            foregroundColor: Colors.black,
+                          ),
+                          child: const Text('Grant Permissions'),
                         ),
                       ],
                     ),
                   ),
-
-                if (_isAnalyzing)
-                  const Padding(
-                    padding: EdgeInsets.all(20),
-                    child: CircularProgressIndicator(color: Color(0xFFFFB020)),
-                  ),
-
-                // 5. Bottom Cinema Controls & Auto Settings Bar
-                Container(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.topCenter,
-                      colors: [
-                        Colors.black.withOpacity(0.92),
-                        Colors.black.withOpacity(0.0),
-                      ],
+                )
+              else
+                const ColoredBox(
+                  color: Color(0xFF0D1017),
+                  child: Center(
+                    child: Text(
+                      'Camera2 Native View ready on Android device\n(iOS AVFoundation bridge prepared)',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white54),
                     ),
                   ),
-                  child: Column(
-                    children: [
-                      if (_activePlan != null)
-                        GestureDetector(
-                          onTap: () => _showDirectorPlanSheet(_activePlan!),
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 12),
+                ),
+
+              // Layer 1: Real Zebras + Focus Peaking + ML Kit Face Brackets + Horizon Level
+              IgnorePointer(
+                child: CustomPaint(
+                  painter: CinemaOverlaysPainter(
+                    telemetry: _telemetry,
+                    tiltDegrees: _tiltDegrees,
+                    showGrid: _showGrid,
+                    showAnamorphic: _showAnamorphic,
+                    showZebras: _showZebras,
+                    zebraThreshold: _zebraThreshold,
+                    showPeaking: _showPeaking || _settings.afMode == 'manual',
+                    showFaces: _showFaces,
+                    focusTapPoint: _focusTapPoint,
+                  ),
+                ),
+              ),
+
+              // Layer 2: Safe-Area HUD
+              SafeArea(
+                child: Column(
+                  children: [
+                    // Top Blackmagic Telemetry Strip
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+                      child: Row(
+                        children: [
+                          // Hybrid ON/OFF Quick Toggle Pill
+                          GestureDetector(
+                            onTap: _toggleHybridQuick,
+                            onLongPress: _openSettingsSheet,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: _hybridEnabled
+                                    ? const Color(0xFF0284C7).withOpacity(0.9)
+                                    : Colors.black.withOpacity(0.75),
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(
+                                  color: _hybridEnabled
+                                      ? const Color(0xFF38BDF8)
+                                      : const Color(0xFFFFB020),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    _hybridEnabled
+                                        ? Icons.cloud_done
+                                        : Icons.offline_bolt,
+                                    size: 13,
+                                    color: Colors.white,
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    _hybridEnabled ? 'HYBRID ON' : 'OFFLINE AI',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 0.4,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          // REC / Resolution / 50Hz Status Badges
+                          Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 8),
+                                horizontal: 8, vertical: 5),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF1A1F2B).withOpacity(0.9),
+                              color: Colors.black.withOpacity(0.72),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              _isRecording
+                                  ? '● REC ${(_recordSeconds ~/ 60).toString().padLeft(2, '0')}:${(_recordSeconds % 60).toString().padLeft(2, '0')}'
+                                  : '${_settings.recordQuality.toUpperCase()} • ${_india50Hz ? "50Hz" : "60Hz"}',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: _isRecording
+                                    ? Colors.redAccent
+                                    : Colors.white,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures()
+                                ],
+                              ),
+                            ),
+                          ),
+                          const Spacer(),
+                          _topIcon(
+                            icon: _voiceEnabled
+                                ? Icons.record_voice_over
+                                : Icons.voice_over_off,
+                            active: _voiceEnabled,
+                            onTap: () {
+                              setState(() => _voiceEnabled = !_voiceEnabled);
+                              _savePrefs();
+                            },
+                          ),
+                          _topIcon(
+                            icon: _settings.torchOn
+                                ? Icons.flashlight_on
+                                : Icons.flashlight_off,
+                            active: _settings.torchOn,
+                            onTap: () {
+                              setState(() => _settings = _settings.copyWith(
+                                  torchOn: !_settings.torchOn));
+                              _applyCurrentSettings();
+                            },
+                          ),
+                          _topIcon(
+                            icon: Icons.video_library_outlined,
+                            active: false,
+                            onTap: _openClipsSheet,
+                          ),
+                          _topIcon(
+                            icon: Icons.tune,
+                            active: false,
+                            onTap: _openSettingsSheet,
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    // AR Live Director Cue Pill + Live Histogram Row
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (!_isScouting) _buildArCuePill(topCue),
+                                const SizedBox(height: 4),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withOpacity(0.55),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    _hwStatus,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 9.5,
+                                      color: Colors.white70,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          LiveHistogramWidget(
+                            telemetry: _telemetry,
+                            rgbMode: _rgbHistogram,
+                            onToggleMode: () =>
+                                setState(() => _rgbHistogram = !_rgbHistogram),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    // Right-Edge Quick Overlay Rail + Center 360° Scout Radar
+                    Expanded(
+                      child: Stack(
+                        children: [
+                          Positioned(
+                            right: 10,
+                            top: 14,
+                            child: Column(
+                              children: [
+                                _railToggle('ZEB', _showZebras, () {
+                                  setState(() => _showZebras = !_showZebras);
+                                  _syncAnalysisConfig();
+                                }),
+                                _railToggle(
+                                    'PEAK',
+                                    _showPeaking ||
+                                        _settings.afMode == 'manual', () {
+                                  setState(() => _showPeaking = !_showPeaking);
+                                  _syncAnalysisConfig();
+                                }),
+                                _railToggle('FACE', _showFaces, () {
+                                  setState(() => _showFaces = !_showFaces);
+                                  _syncAnalysisConfig();
+                                }),
+                                _railToggle('GRID', _showGrid, () {
+                                  setState(() => _showGrid = !_showGrid);
+                                }),
+                              ],
+                            ),
+                          ),
+
+                          // Live 360° Pan Scout Radar Overlay
+                          if (_isScouting)
+                            Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 22, vertical: 18),
+                                decoration: BoxDecoration(
+                                  color:
+                                      const Color(0xFF0E1117).withOpacity(0.9),
+                                  borderRadius: BorderRadius.circular(22),
+                                  border: Border.all(
+                                      color: const Color(0xFFFFB020),
+                                      width: 1.5),
+                                ),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text(
+                                      'LIVE 360° PAN SCOUT',
+                                      style: TextStyle(
+                                        color: Color(0xFFFFB020),
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                        letterSpacing: 1.1,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    ScoutRadarWidget(
+                                      progressDeg: _scoutYawDeg,
+                                      currentYawDeg: _scoutYawDeg,
+                                      sectorLuminance: _liveSectorLum,
+                                      size: 132,
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      '${_scoutYawDeg.round()}° / 360°  •  ${_panSamples.length} frames',
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    const Text(
+                                      'Rotate slowly to map light, shadows & background',
+                                      style: TextStyle(
+                                          fontSize: 11, color: Colors.white60),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        TextButton(
+                                          onPressed: _cancelScout,
+                                          child: const Text('Cancel'),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        ElevatedButton(
+                                          style: ElevatedButton.styleFrom(
+                                            backgroundColor:
+                                                const Color(0xFFFFB020),
+                                            foregroundColor: Colors.black,
+                                          ),
+                                          onPressed: _finish360Scout,
+                                          child: const Text('Analyze Now'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+
+                          if (_isAnalyzing)
+                            Center(
+                              child: Container(
+                                padding: const EdgeInsets.all(22),
+                                decoration: BoxDecoration(
+                                  color: Colors.black87,
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                                child: const Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    CircularProgressIndicator(
+                                        color: Color(0xFFFFB020)),
+                                    SizedBox(height: 12),
+                                    Text(
+                                      'Analyzing 360° scene...',
+                                      style: TextStyle(fontSize: 13),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+
+                    // Bottom Pro Console (Lens Bar + Wheel Slider + Readouts + Shutter Row)
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(12, 6, 12, 14),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.bottomCenter,
+                          end: Alignment.topCenter,
+                          colors: [
+                            Colors.black.withOpacity(0.95),
+                            Colors.black.withOpacity(0.55),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          // Lens Switcher Pills
+                          if (_activeWheel == _WheelControl.none && !_isScouting)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: ['0.5x', '1x', '2x', 'front']
+                                    .map((role) {
+                                  final active = _activeLens == role;
+                                  return GestureDetector(
+                                    onTap: () => _switchLens(role),
+                                    child: Container(
+                                      margin: const EdgeInsets.symmetric(
+                                          horizontal: 4),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 11, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: active
+                                            ? const Color(0xFFFFB020)
+                                            : Colors.black.withOpacity(0.65),
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(
+                                          color: active
+                                              ? const Color(0xFFFFB020)
+                                              : Colors.white24,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        role == 'front' ? 'FLIP' : role,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: active
+                                              ? Colors.black
+                                              : Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                            ),
+
+                          // Expandable Pro Tactile Wheel Slider
+                          _buildActiveWheel(),
+
+                          // Blackmagic-style Clickable Telemetry Strip
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 5),
+                            margin: const EdgeInsets.only(bottom: 10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF10141D).withOpacity(0.88),
                               borderRadius: BorderRadius.circular(12),
                               border: Border.all(color: Colors.white12),
                             ),
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceAround,
                               children: [
-                                _miniHud('FPS', '${_activePlan!.settings.fps}'),
-                                _miniHud(
-                                    'SHT', _activePlan!.settings.shutterLabel),
-                                _miniHud('ISO', '${_activePlan!.settings.iso}'),
-                                _miniHud('WB',
-                                    '${_activePlan!.settings.whiteBalanceKelvin}K'),
-                                _miniHud('EV',
-                                    '${_activePlan!.settings.exposureCompensationEv}'),
-                                const Icon(Icons.auto_awesome,
-                                    size: 16, color: Color(0xFFFFB020)),
+                                _paramChip('FPS', '${_settings.fps}',
+                                    _WheelControl.fps),
+                                _paramChip('SHT', _settings.shutterLabel,
+                                    _WheelControl.shutter),
+                                _paramChip('ISO', '${_settings.iso}',
+                                    _WheelControl.iso),
+                                _paramChip(
+                                  'WB',
+                                  _settings.wbMode == 'auto'
+                                      ? 'AWB'
+                                      : '${_settings.whiteBalanceKelvin}K',
+                                  _WheelControl.wb,
+                                ),
+                                _paramChip(
+                                  'EV',
+                                  _settings.exposureCompensationEv
+                                      .toStringAsFixed(1),
+                                  _WheelControl.ev,
+                                ),
+                                _paramChip(
+                                  'FOC',
+                                  _settings.afMode == 'manual' ? 'MF' : 'AF',
+                                  _WheelControl.focus,
+                                ),
+                                _paramChip('LUT', _settings.lut.shortName,
+                                    _WheelControl.lut),
                               ],
                             ),
                           ),
-                        ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: [
-                          // Scout Scene Button
-                          ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xFF1E2433),
-                              foregroundColor: const Color(0xFFFFB020),
-                              side: const BorderSide(color: Color(0xFFFFB020)),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 14, vertical: 12),
-                            ),
-                            onPressed: _isRecording ? null : _startScoutWizard,
-                            icon: const Icon(Icons.radar, size: 18),
-                            label: const Text(
-                              'SCOUT SCENE',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold, fontSize: 12),
-                            ),
-                          ),
 
-                          // Cinema Record Button
-                          GestureDetector(
-                            onTap: _toggleRecording,
-                            child: Container(
-                              width: 72,
-                              height: 72,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                border:
-                                    Border.all(color: Colors.white, width: 4),
-                              ),
-                              padding: const EdgeInsets.all(6),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  color: Colors.redAccent,
-                                  borderRadius: BorderRadius.circular(
-                                      _isRecording ? 8 : 30),
+                          // Main Action Row: 360° Scout | Cinema REC | Director Tricks
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF1B2130),
+                                  foregroundColor: const Color(0xFFFFB020),
+                                  side: const BorderSide(
+                                      color: Color(0xFFFFB020)),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 13, vertical: 11),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                onPressed: _isRecording || _isScouting
+                                    ? null
+                                    : _start360Scout,
+                                icon: const Icon(Icons.radar, size: 18),
+                                label: const Text(
+                                  '360° SCOUT',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 11.5),
                                 ),
                               ),
-                            ),
-                          ),
 
-                          // View Director Tricks Button
-                          ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xFF1E2433),
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 14, vertical: 12),
-                            ),
-                            onPressed: _activePlan == null
-                                ? null
-                                : () => _showDirectorPlanSheet(_activePlan!),
-                            icon: const Icon(Icons.movie_filter, size: 18),
-                            label: const Text(
-                              'TRICKS',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold, fontSize: 12),
-                            ),
+                              // Cinema Record Trigger
+                              GestureDetector(
+                                onTap: _toggleRecording,
+                                child: Container(
+                                  width: 70,
+                                  height: 70,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                        color: _isRecording
+                                            ? Colors.redAccent
+                                            : Colors.white,
+                                        width: 3.5),
+                                  ),
+                                  padding: const EdgeInsets.all(6),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 180),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFE11D48),
+                                      borderRadius: BorderRadius.circular(
+                                          _isRecording ? 8 : 30),
+                                    ),
+                                  ),
+                                ),
+                              ),
+
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF1B2130),
+                                  foregroundColor: Colors.white,
+                                  side:
+                                      const BorderSide(color: Colors.white24),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 13, vertical: 11),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                onPressed: _activePlan == null
+                                    ? null
+                                    : () => showDirectorPlanSheet(
+                                          context: context,
+                                          plan: _activePlan!,
+                                          onSpeakPlan: () => _voice.speak(
+                                              _activePlan!.voiceSummary,
+                                              force: true),
+                                        ),
+                                icon: const Icon(Icons.movie_filter, size: 18),
+                                label: const Text(
+                                  'DIRECTOR',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 11.5),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildArCuePill(DirectorCue cue) {
+    final Color bg;
+    final Color accent;
+    IconData icon;
+    switch (cue.severity) {
+      case 'ok':
+        bg = const Color(0xFF064E3B).withOpacity(0.84);
+        accent = const Color(0xFF4ADE80);
+        icon = Icons.check_circle_outline;
+        break;
+      case 'alert':
+        bg = const Color(0xFF7F1D1D).withOpacity(0.88);
+        accent = const Color(0xFFFCA5A5);
+        icon = Icons.warning_amber_rounded;
+        break;
+      default:
+        bg = Colors.black.withOpacity(0.75);
+        accent = const Color(0xFFFFB020);
+        icon = Icons.assistant_navigation;
+    }
+    if (cue.direction == 'left') icon = Icons.arrow_back;
+    if (cue.direction == 'right') icon = Icons.arrow_forward;
+    if (cue.direction == 'up') icon = Icons.arrow_upward;
+    if (cue.direction == 'down') icon = Icons.arrow_downward;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: accent.withOpacity(0.7)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: accent),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              cue.message,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.bold,
+                color: accent,
+              ),
             ),
           ),
         ],
@@ -883,59 +1637,113 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen> {
     );
   }
 
-  Widget _miniHud(String label, String val) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(label,
-            style: const TextStyle(fontSize: 9, color: Colors.white54)),
-        Text(val,
-            style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-                color: Colors.white)),
-      ],
+  Widget _topIcon({
+    required IconData icon,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 4),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: active
+                ? const Color(0xFFFFB020).withOpacity(0.28)
+                : Colors.black.withOpacity(0.65),
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: active ? const Color(0xFFFFB020) : Colors.white24,
+            ),
+          ),
+          child: Icon(
+            icon,
+            size: 16,
+            color: active ? const Color(0xFFFFB020) : Colors.white,
+          ),
+        ),
+      ),
     );
   }
-}
 
-class _CinemaGridPainter extends CustomPainter {
-  final double tiltDegrees;
-  final bool isLevel;
-
-  _CinemaGridPainter({required this.tiltDegrees, required this.isLevel});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final gridPaint = Paint()
-      ..color = Colors.white.withOpacity(0.22)
-      ..strokeWidth = 0.8;
-
-    // Rule of thirds lines
-    canvas.drawLine(
-        Offset(size.width / 3, 0), Offset(size.width / 3, size.height), gridPaint);
-    canvas.drawLine(Offset(size.width * 2 / 3, 0),
-        Offset(size.width * 2 / 3, size.height), gridPaint);
-    canvas.drawLine(Offset(0, size.height / 3),
-        Offset(size.width, size.height / 3), gridPaint);
-    canvas.drawLine(Offset(0, size.height * 2 / 3),
-        Offset(size.width, size.height * 2 / 3), gridPaint);
-
-    // Center Horizon Spirit Level
-    final center = Offset(size.width / 2, size.height / 2);
-    final levelPaint = Paint()
-      ..color = isLevel ? const Color(0xFF4ADE80) : const Color(0xFFFFB020)
-      ..strokeWidth = 2.0;
-
-    canvas.save();
-    canvas.translate(center.dx, center.dy);
-    canvas.rotate(-tiltDegrees * (math.pi / 180));
-    canvas.drawLine(const Offset(-36, 0), const Offset(-10, 0), levelPaint);
-    canvas.drawLine(const Offset(10, 0), const Offset(36, 0), levelPaint);
-    canvas.restore();
+  Widget _railToggle(String label, bool active, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        width: 44,
+        margin: const EdgeInsets.only(bottom: 7),
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        decoration: BoxDecoration(
+          color: active
+              ? const Color(0xFFFFB020).withOpacity(0.88)
+              : Colors.black.withOpacity(0.62),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: active ? const Color(0xFFFFB020) : Colors.white24,
+          ),
+        ),
+        child: Text(
+          label,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 9,
+            fontWeight: FontWeight.bold,
+            color: active ? Colors.black : Colors.white70,
+          ),
+        ),
+      ),
+    );
   }
 
-  @override
-  bool shouldRepaint(covariant _CinemaGridPainter oldDelegate) =>
-      oldDelegate.tiltDegrees != tiltDegrees || oldDelegate.isLevel != isLevel;
+  Widget _paramChip(String label, String val, _WheelControl wheel) {
+    final selected = _activeWheel == wheel;
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() {
+          _activeWheel = selected ? _WheelControl.none : wheel;
+        });
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? const Color(0xFFFFB020).withOpacity(0.22)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected ? const Color(0xFFFFB020) : Colors.transparent,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 8.5,
+                color: selected ? const Color(0xFFFFB020) : Colors.white54,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            Text(
+              val,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.bold,
+                color: selected ? const Color(0xFFFFB020) : Colors.white,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

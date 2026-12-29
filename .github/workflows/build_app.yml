@@ -27,8 +27,51 @@ jobs:
       - name: Ensure Android project scaffolding
         run: flutter create . --org com.cineai --project-name cineai_director --platforms=android
 
+      - name: Configure Android compileSdk 35, minSdk 24, and bundled ML Kit Face Detection
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          gradle_path = Path("android/app/build.gradle")
+          kts_path = Path("android/app/build.gradle.kts")
+          target = gradle_path if gradle_path.exists() else kts_path
+          text = target.read_text(encoding="utf-8")
+
+          # Force compileSdk = 35 and minSdk = 24 for Camera2 Pro + ML Kit Face Detection 16.1.7
+          text = re.sub(r"\bcompileSdk\s*=?\s*[^\s]+", "compileSdk = 35", text, count=1)
+          text = re.sub(r"\bcompileSdkVersion\s+[^\s]+", "compileSdkVersion 35", text, count=1)
+          text = re.sub(r"\bminSdk\s*=?\s*[^\s]+", "minSdk = 24", text, count=1)
+          text = re.sub(r"\bminSdkVersion\s+[^\s]+", "minSdkVersion 24", text, count=1)
+
+          dep_line = (
+              '    implementation("com.google.mlkit:face-detection:16.1.7")'
+              if target == kts_path
+              else "    implementation 'com.google.mlkit:face-detection:16.1.7'"
+          )
+          if "com.google.mlkit:face-detection" not in text:
+              if "dependencies {" in text:
+                  text = text.replace("dependencies {", f"dependencies {{\n{dep_line}", 1)
+              else:
+                  text += f"\ndependencies {{\n{dep_line}\n}}\n"
+
+          target.write_text(text, encoding="utf-8")
+
+          props_path = Path("android/gradle.properties")
+          if props_path.exists():
+              props = props_path.read_text(encoding="utf-8")
+              if "android.suppressUnsupportedCompileSdk" not in props:
+                  props += "\nandroid.suppressUnsupportedCompileSdk=35\n"
+                  props_path.write_text(props, encoding="utf-8")
+
+          print(f"Patched {target} cleanly.")
+          PY
+
       - name: Get dependencies
         run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Build Release APK
         run: flutter build apk --release

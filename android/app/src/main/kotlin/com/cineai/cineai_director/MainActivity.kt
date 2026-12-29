@@ -1,64 +1,169 @@
 package com.cineai.cineai_director
 
+import android.app.Activity
 import android.content.Context
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CameraMetadata
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMessageCodec
+import io.flutter.plugin.platform.PlatformView
+import io.flutter.plugin.platform.PlatformViewFactory
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
-    private val CHANNEL = "com.cineai.director/pro_camera"
+    companion object {
+        private const val VIEW_TYPE = "com.cineai.director/camera_view"
+        private const val METHOD_CHANNEL = "com.cineai.director/pro_camera"
+        private const val TELEMETRY_CHANNEL = "com.cineai.director/telemetry"
+    }
+
+    private var activeCameraView: ProCameraView? = null
+    private var telemetrySink: EventChannel.EventSink? = null
+    private val ioExecutor = Executors.newSingleThreadExecutor()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        // 1. Live telemetry stream (64-bin RGB/Luma histogram, zebras, peaking, ML Kit faces)
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, TELEMETRY_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    telemetrySink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    telemetrySink = null
+                }
+            })
+
+        // 2. Register native Camera2 Pro PlatformView
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            VIEW_TYPE,
+            ProCameraViewFactory(this) { view ->
+                activeCameraView = view
+            }
+        )
+
+        // 3. Hardware Control MethodChannel (shared contract with Phase 2 iOS AVFoundation)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
+                val cam = activeCameraView
                 when (call.method) {
                     "getCapabilities" -> {
-                        result.success(inspectBackCameraCapabilities())
+                        if (cam != null) {
+                            result.success(cam.getCapabilities())
+                        } else {
+                            result.success(ProCameraView.inspectDefaultCapabilities(applicationContext))
+                        }
                     }
+
                     "applyProSettings" -> {
-                        val fps = call.argument<Int>("fps") ?: 24
-                        val iso = call.argument<Int>("iso") ?: 100
-                        val kelvin = call.argument<Int>("whiteBalanceKelvin") ?: 5200
-                        val shutterNs = (call.argument<Number>("shutterNs")?.toLong()) ?: 20_000_000L
-                        val shutterDenom = if (shutterNs > 0) (1_000_000_000L / shutterNs) else 50L
-                        val caps = inspectBackCameraCapabilities()
-                        val manualOk = caps["supportsManualSensor"] as? Boolean ?: false
-                        val modeTag = if (manualOk) "Camera2 Pro" else "AE-Lock Pro"
-                        result.success("$modeTag: ${fps}fps • 1/${shutterDenom}s • ISO $iso • ${kelvin}K")
+                        val args = (call.arguments as? Map<*, *>)?.entries
+                            ?.associate { (k, v) -> k.toString() to v } ?: emptyMap()
+                        if (cam != null) {
+                            result.success(cam.applyProSettings(args))
+                        } else {
+                            result.success("Camera initializing...")
+                        }
                     }
+
+                    "setZoom" -> {
+                        val zoom = (call.argument<Number>("zoom")?.toFloat()) ?: 1.0f
+                        result.success((cam?.setZoom(zoom) ?: zoom).toDouble())
+                    }
+
+                    "switchLens" -> {
+                        val target = call.argument<String>("lens") ?: "1x"
+                        result.success(cam?.switchLens(target) ?: mapOf("ok" to false))
+                    }
+
+                    "setFocusPoint" -> {
+                        val x = call.argument<Double>("x") ?: 0.5
+                        val y = call.argument<Double>("y") ?: 0.5
+                        cam?.setFocusPoint(x, y)
+                        result.success(true)
+                    }
+
+                    "setAnalysisConfig" -> {
+                        val args = (call.arguments as? Map<*, *>)?.entries
+                            ?.associate { (k, v) -> k.toString() to v } ?: emptyMap()
+                        cam?.setAnalysisConfig(args)
+                        result.success(true)
+                    }
+
+                    "captureScoutFrame" -> {
+                        val maxWidth = call.argument<Int>("maxWidth") ?: 720
+                        val quality = call.argument<Int>("quality") ?: 78
+                        val bmp = cam?.grabPreviewBitmap()
+                        if (cam == null || bmp == null) {
+                            result.success(null)
+                        } else {
+                            ioExecutor.execute {
+                                val bytes = cam.encodeScoutBitmap(bmp, maxWidth, quality)
+                                runOnUiThread { result.success(bytes) }
+                            }
+                        }
+                    }
+
+                    "startRecording" -> {
+                        val quality = call.argument<String>("quality") ?: "1080p"
+                        val fps = call.argument<Int>("fps") ?: 24
+                        result.success(cam?.startRecording(quality, fps) ?: mapOf("ok" to false))
+                    }
+
+                    "stopRecording" -> {
+                        result.success(cam?.stopRecording() ?: mapOf("ok" to false))
+                    }
+
+                    "getLastClips" -> {
+                        result.success(cam?.getLastClips() ?: emptyList<Map<String, Any>>())
+                    }
+
+                    "pauseCamera" -> {
+                        cam?.pauseCamera()
+                        result.success(true)
+                    }
+
+                    "resumeCamera" -> {
+                        cam?.resumeCamera()
+                        result.success(true)
+                    }
+
                     else -> result.notImplemented()
                 }
             }
     }
 
-    private fun inspectBackCameraCapabilities(): Map<String, Any> {
-        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        for (id in manager.cameraIdList) {
-            val chars = manager.getCameraCharacteristics(id)
-            val facing = chars.get(CameraCharacteristics.LENS_FACING)
-            if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                val level = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
-                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
-                val supportsManual = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
-                val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-                return mapOf(
-                    "hardwareLevel" to (level ?: -1),
-                    "supportsManualSensor" to supportsManual,
-                    "minIso" to (isoRange?.lower ?: 50),
-                    "maxIso" to (isoRange?.upper ?: 3200)
-                )
+    fun emitTelemetry(payload: Map<String, Any>) {
+        telemetrySink?.success(payload)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        activeCameraView?.pauseCamera()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activeCameraView?.resumeCamera()
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private inner class ProCameraViewFactory(
+        private val activity: Activity,
+        private val onCreated: (ProCameraView) -> Unit
+    ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+        override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
+            val view = ProCameraView(context, activity) { payload ->
+                emitTelemetry(payload)
             }
+            onCreated(view)
+            return view
         }
-        return mapOf(
-            "hardwareLevel" to -1,
-            "supportsManualSensor" to false,
-            "minIso" to 50,
-            "maxIso" to 3200
-        )
     }
 }

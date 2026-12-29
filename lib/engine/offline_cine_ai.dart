@@ -3,11 +3,15 @@ import 'dart:typed_data';
 import 'package:image/image.dart' as img;
 import '../models/cine_models.dart';
 
-/// 100% Offline Inbuilt Computer Vision & Cinematography AI Engine.
-/// Runs completely on-device with zero internet, zero API cost, and <80ms latency.
+/// 100% Offline Inbuilt Cinematography AI Engine (v2).
+/// Combines:
+///  - Live 360° Pan Scout directional light & clutter mapping
+///  - Real on-device ML Kit Face Detection telemetry (headroom, eye-line, face luminance)
+///  - Exact 180° shutter math + 50Hz Punjab indoor LED anti-flicker rules
+///  - Real-time AR Director Cues for viewfinder HUD
+///  - Multilingual spoken summaries (English / Hindi / Punjabi)
 class OfflineCineAI {
-  /// Analyzes a single JPEG frame for luminance, dynamic range, color temperature (Kelvin),
-  /// directional lighting, and Sobel edge-density (background clutter).
+  /// Legacy single-frame pixel analyzer (kept as fallback when needed).
   FrameMetrics analyzeFrame(Uint8List jpegBytes) {
     final decoded = img.decodeImage(jpegBytes);
     if (decoded == null) {
@@ -24,21 +28,15 @@ class OfflineCineAI {
       );
     }
 
-    // Downscale to 120x90 for blazing-fast on-device math
-    final small = img.copyResize(decoded, width: 120, height: 90);
+    final small = img.copyResize(decoded, width: 96, height: 64);
     final w = small.width;
     final h = small.height;
     final total = w * h;
 
-    double sumLum = 0;
-    double sumLumSq = 0;
-    double sumR = 0, sumG = 0, sumB = 0;
-    int highlights = 0;
-    int shadows = 0;
-
+    double sumLum = 0, sumLumSq = 0, sumR = 0, sumB = 0;
     double leftSum = 0, rightSum = 0, topSum = 0, centerSum = 0;
     int leftCnt = 0, rightCnt = 0, topCnt = 0, centerCnt = 0;
-
+    int highlights = 0, shadows = 0;
     final lumGrid = List<double>.filled(total, 0);
 
     for (int y = 0; y < h; y++) {
@@ -47,20 +45,14 @@ class OfflineCineAI {
         final r = p.r.toDouble();
         final g = p.g.toDouble();
         final b = p.b.toDouble();
-
-        // Rec. 709 luminance
         final lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         lumGrid[y * w + x] = lum;
-
         sumLum += lum;
         sumLumSq += lum * lum;
         sumR += r;
-        sumG += g;
         sumB += b;
-
-        if (lum >= 242) highlights++;
-        if (lum <= 16) shadows++;
-
+        if (lum >= 240) highlights++;
+        if (lum <= 15) shadows++;
         if (x < w ~/ 2) {
           leftSum += lum;
           leftCnt++;
@@ -80,21 +72,14 @@ class OfflineCineAI {
     }
 
     final avgLum = sumLum / total;
-    final variance = math.max(0.0, (sumLumSq / total) - (avgLum * avgLum));
-    final stdDev = math.sqrt(variance);
-
-    // Estimate ambient Kelvin using RGB R/B ratio heuristic calibrated for mobile sensors
-    final avgR = math.max(1.0, sumR / total);
-    final avgB = math.max(1.0, sumB / total);
-    final rbRatio = avgR / avgB;
-    // Higher R/B => warmer tungsten (2800K-3800K); lower R/B => cooler shade/daylight (5600K-7200K)
+    final stdDev =
+        math.sqrt(math.max(0.0, (sumLumSq / total) - (avgLum * avgLum)));
+    final rbRatio = math.max(1.0, sumR / total) / math.max(1.0, sumB / total);
     int kelvin = (5600 / math.pow(rbRatio, 0.78)).round().clamp(2800, 7500);
-    // Round to nearest 100K like pro cinema cameras
     kelvin = ((kelvin + 50) ~/ 100) * 100;
 
-    // Sobel edge magnitude for background clutter score
-    double edgeSum = 0;
-    int edgeSamples = 0;
+    double edges = 0;
+    int samples = 0;
     for (int y = 1; y < h - 1; y++) {
       for (int x = 1; x < w - 1; x++) {
         final gx = -lumGrid[(y - 1) * w + (x - 1)] +
@@ -109,26 +94,21 @@ class OfflineCineAI {
             lumGrid[(y + 1) * w + (x - 1)] +
             2 * lumGrid[(y + 1) * w + x] +
             lumGrid[(y + 1) * w + (x + 1)];
-        final mag = math.sqrt(gx * gx + gy * gy);
-        if (mag > 45) edgeSum += 1;
-        edgeSamples++;
+        if (math.sqrt(gx * gx + gy * gy) > 48) edges++;
+        samples++;
       }
     }
-    final clutterScore =
-        ((edgeSum / math.max(1, edgeSamples)) * 180).clamp(0.0, 100.0);
 
     final leftLum = leftSum / math.max(1, leftCnt);
     final rightLum = rightSum / math.max(1, rightCnt);
     final topLum = topSum / math.max(1, topCnt);
     final centerLum = centerSum / math.max(1, centerCnt);
-
     String brightest = 'Center';
-    final maxVal = [leftLum, rightLum, topLum, centerLum].reduce(math.max);
-    if (maxVal == topLum && topLum > avgLum + 14) {
+    if (topLum > avgLum + 15 && topLum >= leftLum && topLum >= rightLum) {
       brightest = 'Top';
-    } else if (maxVal == leftLum && leftLum > rightLum + 10) {
+    } else if (leftLum > rightLum + 10) {
       brightest = 'Left';
-    } else if (maxVal == rightLum && rightLum > leftLum + 10) {
+    } else if (rightLum > leftLum + 10) {
       brightest = 'Right';
     }
 
@@ -138,27 +118,29 @@ class OfflineCineAI {
       highlightClipPct: (highlights / total) * 100,
       shadowClipPct: (shadows / total) * 100,
       estimatedKelvin: kelvin,
-      edgeClutterScore: clutterScore,
+      edgeClutterScore:
+          ((edges / math.max(1, samples)) * 185).clamp(0.0, 100.0),
       brightestQuadrant: brightest,
       leftLum: leftLum,
       rightLum: rightLum,
     );
   }
 
-  /// Generates a complete Pro Cinematography Plan from the 4-angle surroundings scout.
-  ScenePlan buildOfflinePlan({
-    required Map<ScoutAngle, ScoutFrame> scoutFrames,
+  /// Builds a rich 360° Pro Cinematography Plan from Live 360° Pan Scout samples.
+  ScenePlan buildPlanFrom360Scout({
+    required List<PanSample> samples,
     required ShootStyle style,
-    bool india50HzGrid = true,
+    required CameraCapabilities capabilities,
+    required bool india50HzGrid,
+    required DirectorLanguage language,
+    CineLut preferredLut = CineLut.natural,
+    String recordQuality = '1080p',
   }) {
-    final subjectFrame = scoutFrames[ScoutAngle.subject];
-    final lightFrame = scoutFrames[ScoutAngle.lightSource];
-    final bgFrame = scoutFrames[ScoutAngle.background];
-    final wideFrame = scoutFrames[ScoutAngle.wideScene];
-
-    final subM = subjectFrame != null
-        ? analyzeFrame(subjectFrame.jpegBytes)
-        : const FrameMetrics(
+    if (samples.isEmpty) {
+      samples = [
+        PanSample(
+          yawDeg: 0,
+          metrics: const FrameMetrics(
             avgLuminance: 120,
             contrastStdDev: 40,
             highlightClipPct: 1,
@@ -166,227 +148,426 @@ class OfflineCineAI {
             estimatedKelvin: 5200,
             edgeClutterScore: 30,
             brightestQuadrant: 'Left',
-            leftLum: 138,
-            rightLum: 102,
-          );
+            leftLum: 136,
+            rightLum: 104,
+          ),
+        ),
+      ];
+    }
 
-    final lightM =
-        lightFrame != null ? analyzeFrame(lightFrame.jpegBytes) : subM;
-    final bgM = bgFrame != null ? analyzeFrame(bgFrame.jpegBytes) : subM;
-    final wideM = wideFrame != null ? analyzeFrame(wideFrame.jpegBytes) : subM;
+    // Build 12-sector (30° each) 360° surroundings map
+    final lumSums = List<double>.filled(12, 0);
+    final clutterSums = List<double>.filled(12, 0);
+    final counts = List<int>.filled(12, 0);
 
-    // 1. Classify environment
-    final bool isVeryBright = subM.avgLuminance > 175 || wideM.avgLuminance > 180;
-    final bool isLowLight = subM.avgLuminance < 72;
-    final bool isBacklit = (bgM.avgLuminance - subM.avgLuminance) > 38;
-    final bool isWarmIndoor = subM.estimatedKelvin <= 4300;
-    final bool isBusyBg = bgM.edgeClutterScore > 46;
+    double totalLum = 0;
+    double totalClutter = 0;
+    double totalKelvin = 0;
+    double maxHighlightClip = 0;
+    double avgShadowClip = 0;
+    bool hasFace = false;
+    double minFaceLum = 999;
+    double maxLum = -1;
+    double minLum = 999;
+    double keyLightYaw = 0;
+    double cleanestBgYaw = 0;
+    double minClutterSeen = 999;
+    double minYaw = samples.first.yawDeg;
+    double maxYaw = samples.first.yawDeg;
+
+    for (final s in samples) {
+      final normYaw = ((s.yawDeg % 360) + 360) % 360;
+      final sector = (normYaw ~/ 30).clamp(0, 11);
+      lumSums[sector] += s.metrics.avgLuminance;
+      clutterSums[sector] += s.metrics.edgeClutterScore;
+      counts[sector]++;
+
+      totalLum += s.metrics.avgLuminance;
+      totalClutter += s.metrics.edgeClutterScore;
+      totalKelvin += s.metrics.estimatedKelvin;
+      avgShadowClip += s.metrics.shadowClipPct;
+      if (s.metrics.highlightClipPct > maxHighlightClip) {
+        maxHighlightClip = s.metrics.highlightClipPct;
+      }
+      if (s.faceCount > 0) {
+        hasFace = true;
+        if (s.primaryFaceLum >= 0 && s.primaryFaceLum < minFaceLum) {
+          minFaceLum = s.primaryFaceLum;
+        }
+      }
+      if (s.metrics.avgLuminance > maxLum) {
+        maxLum = s.metrics.avgLuminance;
+        keyLightYaw = normYaw;
+      }
+      if (s.metrics.avgLuminance < minLum) {
+        minLum = s.metrics.avgLuminance;
+      }
+      if (s.metrics.edgeClutterScore < minClutterSeen) {
+        minClutterSeen = s.metrics.edgeClutterScore;
+        cleanestBgYaw = normYaw;
+      }
+      if (s.yawDeg < minYaw) minYaw = s.yawDeg;
+      if (s.yawDeg > maxYaw) maxYaw = s.yawDeg;
+    }
+
+    final n = samples.length;
+    final avgLum = totalLum / n;
+    final avgClutter = totalClutter / n;
+    final avgKelvin = (((totalKelvin / n) + 50) ~/ 100) * 100;
+    final meanShadowClip = avgShadowClip / n;
+    final sweepCoverage = (maxYaw - minYaw).abs().clamp(0.0, 360.0);
+
+    final sectorLum = List<double>.generate(
+      12,
+      (i) => counts[i] > 0 ? lumSums[i] / counts[i] : avgLum,
+    );
+    final sectorClutter = List<double>.generate(
+      12,
+      (i) => counts[i] > 0 ? clutterSums[i] / counts[i] : avgClutter,
+    );
+
+    // Classic Rembrandt setup: place camera ~50° off key light axis on the shadow side
+    final recommendedYaw = (cleanestBgYaw + 180.0) % 360.0;
+    final lightToBgAngle = _angleDiff(keyLightYaw, cleanestBgYaw);
+    final isKeyBacklightingCleanBg = lightToBgAngle < 45;
+    final effectiveCamYaw =
+        isKeyBacklightingCleanBg ? (keyLightYaw + 125.0) % 360.0 : recommendedYaw;
+
+    final map = SurroundingsMap(
+      sampleCount: n,
+      sweepCoverageDeg: sweepCoverage,
+      keyLightYawDeg: keyLightYaw,
+      cleanestBgYawDeg: cleanestBgYaw,
+      recommendedCameraYawDeg: effectiveCamYaw,
+      maxLuminance: maxLum,
+      minLuminance: minLum,
+      avgClutter: avgClutter,
+      hasFaceDetected: hasFace,
+      sectorLuminance: sectorLum,
+      sectorClutter: sectorClutter,
+    );
+
+    final dynamicContrast = maxLum - minLum;
+    final isVeryBright = avgLum > 168 || maxLum > 220;
+    final isLowLight = avgLum < 68;
+    final isHighContrast = dynamicContrast > 85 ||
+        (hasFace && minFaceLum < 75 && maxLum > 150);
+    final isWarmIndoor = avgKelvin <= 4300;
+    final isBusyRoom = avgClutter > 46;
 
     String sceneType;
-    if (isBacklit) {
-      sceneType = 'Strong Backlight / High Contrast';
+    if (isHighContrast && !isLowLight) {
+      sceneType = hasFace
+          ? 'High-Contrast Backlit Subject'
+          : 'High Dynamic Range Scene';
     } else if (isVeryBright) {
       sceneType = 'Bright Outdoor Daylight';
     } else if (isLowLight) {
-      sceneType = isWarmIndoor ? 'Low-Light Warm Indoor' : 'Night / Low-Light Scene';
+      sceneType =
+          isWarmIndoor ? 'Low-Light Warm Indoor' : 'Night / Low-Light Scene';
     } else if (isWarmIndoor) {
       sceneType = 'Warm Indoor / Tungsten Mood';
     } else {
-      sceneType = 'Balanced Natural / Soft Window Light';
+      sceneType = 'Balanced Soft Window Light';
     }
 
-    // 2. Compute 180-degree shutter rule + 50Hz anti-flicker math
-    final int fps = style.fps;
+    // Exact 180° shutter rule + 50Hz Punjab anti-flicker lock
+    final fps = capabilities.supportedFps.contains(style.fps)
+        ? style.fps
+        : capabilities.supportedFps.first;
     int shutterDenom;
-    if (india50HzGrid && !isVeryBright) {
-      // Exact multiples of 50Hz prevent LED/tubelight flicker bands in India
-      if (fps <= 25) {
-        shutterDenom = 50;
-      } else if (fps <= 30) {
-        shutterDenom = 50; // Safe 50Hz lock for indoor 30fps
-      } else {
-        shutterDenom = 100; // Safe 50Hz lock for 60fps slow-mo
-      }
+    final applyAntiFlicker = india50HzGrid && !isVeryBright;
+    if (applyAntiFlicker) {
+      shutterDenom = fps >= 50 ? 100 : 50;
     } else {
-      shutterDenom = fps * 2; // Classic 180-degree rule: 1/48, 1/60, 1/120
+      shutterDenom = fps * 2;
       if (isVeryBright) {
-        // Without a physical ND filter outdoors, bump shutter cleanly
-        shutterDenom = math.max(shutterDenom, 250);
+        shutterDenom = math.max(shutterDenom, avgLum > 200 ? 500 : 250);
       }
     }
-    final int shutterNs = (1000000000 / shutterDenom).round();
+    final shutterNs = (1000000000 / shutterDenom).round();
 
-    // 3. Calculate optimal ISO & EV bias
-    int iso;
+    // Calculate clamped real hardware ISO
+    int rawIso;
     double evBias;
     if (isVeryBright) {
-      iso = 50;
-      evBias = subM.highlightClipPct > 8 ? -0.7 : -0.3;
+      rawIso = 50;
+      evBias = maxHighlightClip > 8 ? -0.7 : -0.3;
     } else if (isLowLight) {
-      iso = subM.avgLuminance < 45 ? 1200 : 640;
-      evBias = -0.3; // Keep shadows clean instead of noisy overexposure
-    } else if (isBacklit) {
-      iso = 160;
-      evBias = -0.7; // Protect sky/window highlights
+      rawIso = avgLum < 42 ? 1250 : 640;
+      evBias = -0.3;
+    } else if (isHighContrast) {
+      rawIso = 160;
+      evBias = -0.7;
     } else {
-      iso = 100;
-      evBias = -0.3; // Cinematic highlight protection
+      rawIso = 100;
+      evBias = -0.3;
     }
+    final iso = rawIso.clamp(capabilities.minIso, capabilities.maxIso);
+    final lockedKelvin = avgKelvin.clamp(2800, 7200);
 
-    // 4. White balance lock (compensate slightly for cinematic skin tones)
-    final int lockedKelvin = ((subM.estimatedKelvin + lightM.estimatedKelvin) ~/ 200) * 100;
+    // Suggest LUT matching scene mood if user left Natural
+    final suggestedLut = preferredLut != CineLut.natural
+        ? preferredLut
+        : (isWarmIndoor
+            ? CineLut.warmFilm
+            : (isHighContrast ? CineLut.moody : CineLut.tealOrange));
 
-    // 5. Lens & color profile recommendation
-    final String lens = isBusyBg
-        ? '1x Main (or 2x Tele) — Step closer to blur busy background'
-        : (wideM.avgLuminance > 150
-            ? '1x Main (26mm) for subjects, 0.5x for establishing reveal'
-            : '1x Main Lens (widest f/1.6 aperture for cleanest light)');
-
-    final String colorProfile = isWarmIndoor
-        ? 'Warm Film Moody (Lock WB ${lockedKelvin}K)'
-        : (isVeryBright ? 'Cinema Natural Flat (-0.3 EV)' : 'Clean Rich Contrast');
+    final lens = isBusyRoom
+        ? '1x Main or 2x Tele — step closer for natural bokeh'
+        : (isLowLight
+            ? '1x Main Lens ONLY (widest aperture, cleanest ISO)'
+            : '1x Main (26mm) for subjects • 0.5x for establishing reveal');
 
     final settings = ProCameraSettings(
+      manualMode: capabilities.supportsManualSensor,
       fps: fps,
       shutterLabel: '1/${shutterDenom}s',
       shutterNs: shutterNs,
       iso: iso,
-      whiteBalanceKelvin: lockedKelvin.clamp(2800, 7200),
+      wbMode: capabilities.supportsManualPostProc ? 'manual' : 'auto',
+      whiteBalanceKelvin: lockedKelvin,
+      tint: 0.0,
       exposureCompensationEv: evBias,
+      afMode: hasFace ? 'auto' : 'auto',
+      aeLocked: !capabilities.supportsManualSensor,
+      stabilizationOn: true,
+      recordQuality:
+          recordQuality == '4k' && capabilities.supports4k ? '4k' : '1080p',
+      lut: suggestedLut,
       lensRecommendation: lens,
-      focusMode: 'AF-Lock on Subject Eyes / Center',
-      colorProfile: colorProfile,
-      antiFlicker50Hz: india50HzGrid && !isVeryBright,
+      focusMode: hasFace ? 'Face AF + Focus Peaking' : 'AF / Manual Peak',
+      colorProfile: '${suggestedLut.fullName} (WB ${lockedKelvin}K)',
+      antiFlicker50Hz: applyAntiFlicker,
     );
 
-    // 6. Generate Pro Director Tricks tailored to the 4 scouted views
-    final tricks = <DirectorTrick>[];
-
-    // Where to Shoot / Positioning
-    if (isBacklit) {
-      tricks.add(const DirectorTrick(
-        category: 'Where to Shoot',
-        title: 'Rotate 45° Away from Backlight',
+    final lightDir = _compassOffsetLabel(keyLightYaw);
+    final bgDir = _compassOffsetLabel(cleanestBgYaw);
+    final tricks = <DirectorTrick>[
+      DirectorTrick(
+        category: '360° Key Light & Spot',
+        title: 'Place Key Light at $lightDir (${keyLightYaw.round()}°)',
         detail:
-            'Your background is much brighter than your subject. Turn yourself and the subject 45° sideways so the bright light hits one side of the face as a soft rim/key light instead of washing out the lens.',
-      ));
-    } else if (subM.brightestQuadrant == 'Left' ||
-        subM.brightestQuadrant == 'Right') {
-      final side = subM.brightestQuadrant;
-      final shadowSide = side == 'Left' ? 'Right' : 'Left';
-      tricks.add(DirectorTrick(
-        category: 'Where to Shoot',
-        title: 'Shoot from the $shadowSide (Shadow) Side',
+            'Your 360° scan mapped peak brightness at ${keyLightYaw.round()}° (${maxLum.round()} lum) vs shadow at ${minLum.round()} lum. Angle your subject 45° toward that bright source and stand slightly on the darker side for cinema contrast.',
+      ),
+      DirectorTrick(
+        category: 'Cleanest Background',
+        title: 'Aim Toward $bgDir (${cleanestBgYaw.round()}°)',
         detail:
-            'Main light is coming from the $side. Place your subject angled 45° toward the $side light, and position your camera slightly on the $shadowSide side—this creates instant Netflix-style depth on the face.',
-      ));
-    } else if (subM.brightestQuadrant == 'Top') {
-      tricks.add(const DirectorTrick(
-        category: 'Where to Shoot',
-        title: 'Step 2 Feet Back from Overhead Light',
-        detail:
-            'Overhead light creates harsh eye shadows. Move your subject 2–3 steps back so the overhead light hits at a softer forward angle, or face a nearby window/wall bounce.',
-      ));
-    } else {
-      tricks.add(const DirectorTrick(
-        category: 'Where to Shoot',
-        title: 'Maximize Subject-to-Background Distance',
-        detail:
-            'Pull your subject at least 5–6 feet away from the background wall. Even on a phone sensor, extra background distance creates real optical separation.',
-      ));
-    }
-
-    // Background & Framing Trick
-    if (isBusyBg) {
-      tricks.add(const DirectorTrick(
-        category: 'Framing Trick',
-        title: 'Clean the Busy Background',
-        detail:
-            'High visual clutter detected behind the subject. Shift your camera angle 20° left/right to put a plain wall, foliage, or deeper hallway behind them, and remove bright distracting objects from the edges.',
-      ));
-    } else {
-      tricks.add(const DirectorTrick(
-        category: 'Framing Trick',
-        title: 'Add a Foreground Element for 3D Depth',
-        detail:
-            'Your background is clean. Hold a leaf, doorframe, chair edge, or coffee cup close to the bottom corner of the lens (out of focus) to create an instant cinema foreground layer.',
-      ));
-    }
-
-    // Camera Movement Trick
-    if (fps == 60) {
-      tricks.add(const DirectorTrick(
+            'Lowest visual clutter (${minClutterSeen.round()}%) was scanned near ${cleanestBgYaw.round()}°. Keep your subject 5–6 ft away from that background for genuine optical depth instead of shooting into cluttered walls.',
+      ),
+      DirectorTrick(
+        category: 'Hardware Lock',
+        title: applyAntiFlicker
+            ? '50Hz Anti-Flicker Locked (1/${shutterDenom}s • ISO $iso)'
+            : '180° Shutter Locked (1/${shutterDenom}s • ISO $iso)',
+        detail: applyAntiFlicker
+            ? 'Manual shutter locked at 1/${shutterDenom}s stops Indian LED/tubelight flicker bands completely, while ${lockedKelvin}K WB prevents auto color shifts mid-take.'
+            : 'Locked ${fps}fps + 1/${shutterDenom}s + ${lockedKelvin}K WB delivers true cinema motion cadence and stable skin tones.',
+      ),
+      DirectorTrick(
         category: 'Camera Movement',
-        title: 'Slow Parallax Orbit (2.5x Slow-Mo)',
-        detail:
-            'Lock elbows to your ribs, bend your knees slightly, and glide sideways in a gentle arc around the subject for 4 seconds. Slow it to 40% in editing for a gimbal-smooth cinema shot.',
-      ));
-    } else if (isLowLight) {
-      tricks.add(const DirectorTrick(
-        category: 'Camera Movement',
-        title: 'Keep Motion Ultra-Slow or Locked Off',
-        detail:
-            'In low light, fast pans cause motion smear and noise. Brace your phone against a table/wall or do a tiny 2-inch slow push-in while holding your breath.',
-      ));
-    } else {
-      tricks.add(const DirectorTrick(
-        category: 'Camera Movement',
-        title: 'Cinematic Slow Push-In + Rule of Thirds',
-        detail:
-            'Place the subject’s eyes on the upper-third line. Take one slow, steady step forward over 5 seconds—never zoom digitally while recording.',
-      ));
-    }
+        title: fps >= 60
+            ? 'Silky 2.5x Slow-Mo Parallax Arc'
+            : (isLowLight
+                ? 'Locked-Off or Micro Push-In'
+                : 'Chest-Height Slow Push-In'),
+        detail: fps >= 60
+            ? 'Keep elbows tucked, bend knees, and orbit smoothly sideways for 4 seconds. Slow to 40% in editing for a gimbal-like reveal.'
+            : (isLowLight
+                ? 'Brace elbows or rest the phone on a solid edge and do a gentle 2-inch push-in to avoid low-light motion smear.'
+                : 'Drop camera slightly below eye level, put subject eyes on the upper-third line, and glide forward slowly for 5 seconds.'),
+      ),
+    ];
 
-    // Lighting / Exposure Pro Hack
-    if (isVeryBright) {
-      tricks.add(DirectorTrick(
-        category: 'Pro Lighting Hack',
-        title: 'Protect Highlights & Use Open Shade',
-        detail:
-            'Exposure is locked at $evBias EV so skies don’t blow out white. If filming a person outdoors, step just under a tree/balcony shade facing outward for soft, glowing skin tones.',
-      ));
-    } else if (isLowLight) {
-      tricks.add(DirectorTrick(
-        category: 'Pro Lighting Hack',
-        title: 'Lock ISO $iso + Use Practical Light',
-        detail:
-            'Avoid digital zoom (forces darker telephoto lens). Stay on the 1x main lens and place a warm lamp or phone screen off-camera at 45° as a soft key light.',
-      ));
-    } else {
-      tricks.add(DirectorTrick(
-        category: 'Pro Lighting Hack',
-        title: '50Hz Flicker-Safe + Locked White Balance',
-        detail:
-            'Shutter locked to 1/${shutterDenom}s prevents indoor LED flicker bands, and locking WB at ${lockedKelvin}K stops your video from shifting orange-to-blue mid-shot.',
-      ));
-    }
-
-    // Compute Cinema Readiness Score
     int score = 78;
-    if (subM.highlightClipPct > 10) score -= 12;
-    if (subM.shadowClipPct > 25) score -= 10;
-    if (isBusyBg) score -= 8;
-    if (isBacklit) score -= 10;
-    if (!isLowLight && !isVeryBright && !isBacklit) score += 12;
-    score = score.clamp(45, 96);
+    if (sweepCoverage >= 180) score += 8;
+    if (hasFace) score += 4;
+    if (maxHighlightClip > 10) score -= 12;
+    if (meanShadowClip > 25) score -= 10;
+    if (isBusyRoom) score -= 7;
+    if (isHighContrast) score -= 8;
+    if (!isLowLight && !isVeryBright && !isHighContrast) score += 8;
+    score = score.clamp(45, 98);
 
-    final headline = isBacklit
-        ? 'Backlit scene detected — rotate 45° and lock -0.7 EV to save highlights.'
+    final headline = isHighContrast
+        ? 'High contrast scanned — turn 45° off ${keyLightYaw.round()}° light, clean bg at ${cleanestBgYaw.round()}°.'
         : isLowLight
-            ? 'Low-light scene — stay on 1x main lens, ISO $iso, slow steady movement.'
-            : isVeryBright
-                ? 'Bright daylight — highlights protected at ${evBias} EV, shoot in open shade if possible.'
-                : 'Great natural light — shoot from the shadow side at ${fps}fps, 1/${shutterDenom}s.';
+            ? 'Low-light scan — 1x main lens, ISO $iso, ${fps}fps at 1/${shutterDenom}s.'
+            : '360° scan complete — shoot toward ${cleanestBgYaw.round()}° with key light from ${keyLightYaw.round()}°.';
 
+    final voiceSummary = _buildVoiceSummary(
+      language: language,
+      fps: fps,
+      shutterDenom: shutterDenom,
+      iso: iso,
+      kelvin: lockedKelvin,
+      lightDeg: keyLightYaw.round(),
+      bgDeg: cleanestBgYaw.round(),
+      isLowLight: isLowLight,
+      isHighContrast: isHighContrast,
+    );
+
+    final midSample = samples[samples.length ~/ 2].metrics;
     return ScenePlan(
-      engineUsed: '100% Offline Inbuilt AI',
+      engineUsed: hasFace
+          ? '100% Offline AI + ML Kit Vision'
+          : '100% Offline 360° Sensor AI',
       sceneType: sceneType,
       cinemaScore: score,
       headlineAdvice: headline,
+      voiceSummary: voiceSummary,
       settings: settings,
       tricks: tricks,
-      subjectMetrics: subM,
+      subjectMetrics: midSample,
+      surroundingsMap: map,
     );
+  }
+
+  /// Generates live on-screen AR Director Cues from ML Kit face telemetry & sensors.
+  List<DirectorCue> computeLiveArCues({
+    required LiveTelemetry telemetry,
+    required double tiltDegrees,
+    required bool manualMode,
+    bool hasZebras = true,
+  }) {
+    final cues = <DirectorCue>[];
+
+    // 1. Horizon Tilt Cue
+    if (tiltDegrees.abs() >= 3.5) {
+      cues.add(DirectorCue(
+        message: tiltDegrees > 0
+            ? 'Tilt left ${tiltDegrees.abs().round()}° to level'
+            : 'Tilt right ${tiltDegrees.abs().round()}° to level',
+        severity: 'warn',
+        direction: tiltDegrees > 0 ? 'left' : 'right',
+      ));
+    }
+
+    // 2. ML Kit Real-Time Face Composition Cues
+    if (telemetry.faces.isNotEmpty) {
+      final f = telemetry.faces.first;
+      if (f.headroomPct < 6.0) {
+        cues.add(const DirectorCue(
+          message: 'Tight headroom — tilt up slightly',
+          severity: 'alert',
+          direction: 'up',
+        ));
+      } else if (f.headroomPct > 30.0) {
+        cues.add(const DirectorCue(
+          message: 'Too much headroom — tilt down',
+          severity: 'warn',
+          direction: 'down',
+        ));
+      }
+
+      if (f.centerX < 0.25) {
+        cues.add(const DirectorCue(
+          message: 'Subject far left — pan left',
+          severity: 'warn',
+          direction: 'left',
+        ));
+      } else if (f.centerX > 0.75) {
+        cues.add(const DirectorCue(
+          message: 'Subject far right — pan right',
+          severity: 'warn',
+          direction: 'right',
+        ));
+      }
+
+      if (telemetry.faceBgDelta > 48) {
+        cues.add(const DirectorCue(
+          message: 'Face backlit — rotate 45° sideways',
+          severity: 'alert',
+          direction: 'right',
+        ));
+      } else if (f.faceLum < 60) {
+        cues.add(const DirectorCue(
+          message: 'Face dark — raise ISO or enable Torch',
+          severity: 'warn',
+          direction: 'up',
+        ));
+      }
+    }
+
+    // 3. Highlight Clipping / Exposure Warning
+    if (hasZebras && telemetry.highlightClipPct > 6.0) {
+      cues.add(DirectorCue(
+        message: manualMode
+            ? 'Highlights clipping ${telemetry.highlightClipPct.round()}% — drop ISO/shutter'
+            : 'Highlights clipping ${telemetry.highlightClipPct.round()}% — drop EV',
+        severity: 'alert',
+        direction: 'down',
+      ));
+    }
+
+    // 4. Positive Confirmation when frame is cinema-ready!
+    if (cues.isEmpty) {
+      cues.add(DirectorCue(
+        message: telemetry.faces.isNotEmpty
+            ? 'CINEMA READY • Face well-framed & exposed'
+            : 'FRAME LEVEL • Clean exposure (${telemetry.estimatedKelvin}K)',
+        severity: 'ok',
+        direction: 'none',
+      ));
+    }
+
+    return cues.take(2).toList();
+  }
+
+  String _compassOffsetLabel(double deg) {
+    final d = ((deg % 360) + 360) % 360;
+    if (d < 22.5 || d >= 337.5) return 'front';
+    if (d < 67.5) return 'front-right';
+    if (d < 112.5) return 'right';
+    if (d < 157.5) return 'back-right';
+    if (d < 202.5) return 'behind you';
+    if (d < 247.5) return 'back-left';
+    if (d < 292.5) return 'left';
+    return 'front-left';
+  }
+
+  double _angleDiff(double a, double b) {
+    final d = ((a - b).abs()) % 360;
+    return d > 180 ? 360 - d : d;
+  }
+
+  String _buildVoiceSummary({
+    required DirectorLanguage language,
+    required int fps,
+    required int shutterDenom,
+    required int iso,
+    required int kelvin,
+    required int lightDeg,
+    required int bgDeg,
+    required bool isLowLight,
+    required bool isHighContrast,
+  }) {
+    switch (language) {
+      case DirectorLanguage.hindi:
+        if (isHighContrast) {
+          return 'पीछे तेज़ रोशनी है। 45 डिग्री घूमकर शूट करें। कैमरा $fps FPS, 1/$shutterDenom शटर और ISO $iso पर लॉक है।';
+        }
+        if (isLowLight) {
+          return 'कम रोशनी है। 1x लेंस पर रहें, कैमरा धीरे चलाएं। ISO $iso और $kelvin केल्विन लॉक है।';
+        }
+        return 'सीन तैयार है। साफ बैकग्राउंड $bgDeg डिग्री पर है। $fps FPS, 1/$shutterDenom शटर और ISO $iso लॉक किया गया है।';
+      case DirectorLanguage.punjabi:
+        if (isHighContrast) {
+          return 'ਪਿੱਛੇ ਤੇਜ਼ ਰੌਸ਼ਨੀ ਹੈ। 45 ਡਿਗਰੀ ਘੁੰਮ ਕੇ ਸ਼ੂਟ ਕਰੋ। ਕੈਮਰਾ $fps FPS ਅਤੇ ISO $iso ਤੇ ਲੌਕ ਹੈ।';
+        }
+        if (isLowLight) {
+          return 'ਘੱਟ ਰੌਸ਼ਨੀ ਹੈ। 1x ਲੈਂਜ਼ ਤੇ ਰਹੋ ਤੇ ਕੈਮਰਾ ਹੌਲੀ ਚਲਾਓ। ISO $iso ਅਤੇ $kelvin ਕੈਲਵਿਨ ਲੌਕ ਹੈ।';
+        }
+        return 'ਸੀਨ ਤਿਆਰ ਹੈ। ਸਾਫ਼ ਬੈਕਗ੍ਰਾਊਂਡ $bgDeg ਡਿਗਰੀ ਤੇ ਹੈ। $fps FPS ਅਤੇ 1/$shutterDenom ਸ਼ਟਰ ਲੌਕ ਹੈ।';
+      case DirectorLanguage.english:
+        if (isHighContrast) {
+          return 'Backlight detected. Rotate forty-five degrees off the light at $lightDeg degrees. Locked $fps fps, one over $shutterDenom shutter, ISO $iso.';
+        }
+        if (isLowLight) {
+          return 'Low light scene. Stay on the 1x lens and move slowly. Locked $fps fps, ISO $iso, $kelvin Kelvin.';
+        }
+        return 'Scene locked. Best background is at $bgDeg degrees with key light at $lightDeg degrees. Shooting $fps fps, one over $shutterDenom, ISO $iso.';
+    }
   }
 }
