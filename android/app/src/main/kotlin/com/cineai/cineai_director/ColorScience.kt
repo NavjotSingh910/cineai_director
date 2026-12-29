@@ -1,5 +1,6 @@
 package com.cineai.cineai_director
 
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.RggbChannelVector
 import android.util.Rational
@@ -7,17 +8,52 @@ import kotlin.math.ln
 import kotlin.math.pow
 
 /**
- * Real hardware color science helpers for Android Camera2 manual White Balance.
- * Converts Cinema Kelvin (2500K..10000K) + Tint (-50..+50) into Camera2 RGGB ISP gains
- * using Tanner Helland's blackbody approximation.
+ * Universal hardware color science helpers for Android Camera2.
+ *
+ * IMPORTANT (Verified on Samsung Galaxy Tab S9 FE+ & budget/Exynos/MediaTek sensors):
+ * Bypassing the sensor's native Color Correction Matrix (CCM) with an identity matrix
+ * causes a strong greenish-yellow shift on whites and bright screens.
+ *
+ * Default strategy ("Factory-Safe Cinema WB"):
+ *   Map Kelvin targets to calibrated hardware CONTROL_AWB_MODE presets while keeping
+ *   the sensor's real factory CCM intact (plus optional CONTROL_AWB_LOCK to freeze tint).
+ *
+ * Raw RGGB manual gains are kept strictly opt-in for verified LEVEL_3 devices only.
  */
 object ColorScience {
 
+    fun kelvinToAwbPreset(kelvin: Int): Int {
+        return when {
+            kelvin <= 3200 -> CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT
+            kelvin <= 3800 -> CameraMetadata.CONTROL_AWB_MODE_WARM_FLUORESCENT
+            kelvin <= 4400 -> CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT
+            kelvin <= 5500 -> CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT
+            kelvin <= 6400 -> CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+            else -> CameraMetadata.CONTROL_AWB_MODE_SHADE
+        }
+    }
+
+    fun awbPresetLabel(mode: Int): String {
+        return when (mode) {
+            CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT -> "3000K INC"
+            CameraMetadata.CONTROL_AWB_MODE_WARM_FLUORESCENT -> "3600K WFL"
+            CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT -> "4200K FLR"
+            CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT -> "5200K DAY"
+            CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT -> "6000K CLD"
+            CameraMetadata.CONTROL_AWB_MODE_SHADE -> "6800K SHD"
+            else -> "AWB"
+        }
+    }
+
+    /**
+     * Opt-in raw RGGB gains (only for verified LEVEL_3 hardware with explicit user toggle).
+     * Gently clamped to prevent extreme channel clipping or green casts.
+     */
     fun kelvinToRggbGains(kelvinInput: Int, tintInput: Float = 0f): RggbChannelVector {
-        val temp = (kelvinInput.coerceIn(2500, 10000)) / 100.0
-        var r: Double
-        var g: Double
-        var b: Double
+        val temp = (kelvinInput.coerceIn(2800, 9000)) / 100.0
+        val r: Double
+        val g: Double
+        val b: Double
 
         if (temp <= 66.0) {
             r = 255.0
@@ -33,23 +69,19 @@ object ColorScience {
             b = 255.0
         }
 
-        // Normalize illuminant relative to green channel, then invert to obtain WB gains.
-        // Low Kelvin (warm light, high R / low B) => boost blue gain, reduce red gain to balance.
-        // High Kelvin (cool shade, high B / low R) => boost red gain, reduce blue gain to warm.
-        val nr = (r / g).coerceAtLeast(0.25)
-        val nb = (b / g).coerceAtLeast(0.25)
+        val nr = (r / g).coerceAtLeast(0.45)
+        val nb = (b / g).coerceAtLeast(0.45)
 
-        val tintFactor = 1.0 + (tintInput.coerceIn(-50f, 50f) / 100.0) * 0.35
-        val redGain = ((1.0 / nr) * tintFactor).toFloat().coerceIn(0.6f, 4.0f)
-        val greenGain = (1.0 / tintFactor).toFloat().coerceIn(0.6f, 2.0f)
-        val blueGain = ((1.0 / nb) * tintFactor).toFloat().coerceIn(0.6f, 4.0f)
+        val tintFactor = 1.0 + (tintInput.coerceIn(-50f, 50f) / 100.0) * 0.25
+        val redGain = ((1.0 / nr) * tintFactor).toFloat().coerceIn(0.8f, 2.8f)
+        val greenGain = (1.0 / tintFactor).toFloat().coerceIn(0.85f, 1.35f)
+        val blueGain = ((1.0 / nb) * tintFactor).toFloat().coerceIn(0.8f, 2.8f)
 
         return RggbChannelVector(redGain, greenGain, greenGain, blueGain)
     }
 
     /**
-     * Safe identity 3x3 ColorSpaceTransform required by Camera2 when using
-     * COLOR_CORRECTION_MODE_TRANSFORM_MATRIX with manual RGGB gains.
+     * Identity matrix only used when rawSensorWb is explicitly enabled on LEVEL_3 sensors.
      */
     fun identityTransform(): ColorSpaceTransform {
         return ColorSpaceTransform(

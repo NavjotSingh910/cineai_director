@@ -16,12 +16,11 @@ import kotlin.math.sqrt
 
 /**
  * Real-time on-device Camera2 YUV_420_888 analyzer + Google ML Kit Face Detector.
- * Runs 100% offline with zero internet:
- *  - 64-bin Luma + RGB Histograms
- *  - Real Highlight/Shadow Clipping % + Zebra mask (24x16 grid)
- *  - Real Sobel Edge Clutter + Focus Peaking mask (24x16 grid)
- *  - Directional Light Map (Left/Right/Top/Bottom/Center luminance) & Kelvin estimate
- *  - On-device ML Kit Face Detection (headroom %, eye-line %, tilt, yaw, face luminance)
+ * v2.1 Upgrades:
+ *  - Computes p95 / p99 highlight percentiles to catch blown-out laptop screens & windows
+ *    even when they cover only a small portion of the frame.
+ *  - Adaptive throttling for budget phones / tablets so preview stays smooth & cool.
+ *  - Stride-safe YUV -> NV21 conversion across Samsung Exynos, MediaTek, and Qualcomm HALs.
  */
 class FrameAnalyzer {
     companion object {
@@ -29,7 +28,6 @@ class FrameAnalyzer {
         private const val GRID_W = 24
         private const val GRID_H = 16
         private const val HIST_BINS = 64
-        private const val FACE_MIN_INTERVAL_MS = 180L
     }
 
     private val faceDetector by lazy {
@@ -47,9 +45,11 @@ class FrameAnalyzer {
     @Volatile private var lastFaceDispatchMs = 0L
     @Volatile private var cachedFaces: List<Map<String, Any>> = emptyList()
     @Volatile private var cachedFaceAvgLum: Double = -1.0
+
     @Volatile var enableZebras: Boolean = true
     @Volatile var enablePeaking: Boolean = true
     @Volatile var enableFaceDetection: Boolean = true
+    @Volatile var faceMinIntervalMs: Long = 220L
 
     fun close() {
         try {
@@ -84,21 +84,26 @@ class FrameAnalyzer {
         val uvRowStride = uPlane.rowStride
         val uvPixStride = uPlane.pixelStride
 
-        // Optionally kick off asynchronous ML Kit Face Detection on NV21 copy
+        // Asynchronous ML Kit Face Detection gated by AtomicBoolean
         val nowMs = System.currentTimeMillis()
         if (enableFaceDetection &&
-            nowMs - lastFaceDispatchMs >= FACE_MIN_INTERVAL_MS &&
+            nowMs - lastFaceDispatchMs >= faceMinIntervalMs &&
             faceBusy.compareAndSet(false, true)
         ) {
             lastFaceDispatchMs = nowMs
             try {
                 val nv21 = yuv420ToNv21(image)
                 if (nv21 != null) {
+                    val rotClean = ((rotationDeg % 360) + 360) % 360
+                    val safeRot = when (rotClean) {
+                        90, 180, 270 -> rotClean
+                        else -> 0
+                    }
                     val input = InputImage.fromByteArray(
-                        nv21, srcW, srcH, rotationDeg, InputImage.IMAGE_FORMAT_NV21
+                        nv21, srcW, srcH, safeRot, InputImage.IMAGE_FORMAT_NV21
                     )
-                    val dispW = if (rotationDeg == 90 || rotationDeg == 270) srcH else srcW
-                    val dispH = if (rotationDeg == 90 || rotationDeg == 270) srcW else srcH
+                    val dispW = if (safeRot == 90 || safeRot == 270) srcH else srcW
+                    val dispH = if (safeRot == 90 || safeRot == 270) srcW else srcH
                     faceDetector.process(input)
                         .addOnSuccessListener { faces ->
                             cachedFaces = mapFaces(faces, dispW, dispH, isFrontCamera)
@@ -118,7 +123,7 @@ class FrameAnalyzer {
             }
         }
 
-        // Work on a compact 72x48 display-oriented sample grid for ultra-fast <5ms math
+        // Fast 72x48 display-oriented sample grid
         val sampleW = 72
         val sampleH = 48
         val lumGrid = FloatArray(sampleW * sampleH)
@@ -152,7 +157,6 @@ class FrameAnalyzer {
                     nx = 1f - nx
                 }
 
-                // Map display normalized (nx, ny) back to sensor coordinates
                 val sxNorm: Float
                 val syNorm: Float
                 when (rotNorm) {
@@ -204,7 +208,7 @@ class FrameAnalyzer {
                 sumG += g
                 sumB += b
 
-                if (yVal >= 240) highlights++
+                if (yVal >= 238) highlights++
                 if (yVal <= 15) shadows++
 
                 if (dx < sampleW / 2) { leftSum += lum; leftCnt++ } else { rightSum += lum; rightCnt++ }
@@ -223,10 +227,18 @@ class FrameAnalyzer {
             }
         }
 
-        val total = (sampleW * sampleH).toDouble()
+        val totalInt = sampleW * sampleH
+        val total = totalInt.toDouble()
         val avgLum = sumLum / total
         val variance = max(0.0, (sumLumSq / total) - (avgLum * avgLum))
         val stdDev = sqrt(variance)
+
+        // Compute p95 / p99 luminance to catch blown-out laptop screens & bright windows
+        val p95Lum = histPercentile(lumaHist, totalInt, 0.95)
+        val p99Lum = histPercentile(lumaHist, totalInt, 0.99)
+        val highlightClipPct = (highlights / total) * 100.0
+        val shadowClipPct = (shadows / total) * 100.0
+        val brightScreenOrWindow = highlightClipPct >= 1.8 || p99Lum >= 246.0
 
         val avgR = max(1.0, sumR / total)
         val avgB = max(1.0, sumB / total)
@@ -260,10 +272,8 @@ class FrameAnalyzer {
             }
         }
         val clutterScore = ((edgeHits.toDouble() / max(1, edgeSamples)) * 185.0).coerceIn(0.0, 100.0)
-        // Compute a sharpness score (higher = crisper focus!)
         val focusSharpness = ((peakingGrid.average() / 180.0) * 100.0).coerceIn(0.0, 100.0)
 
-        // Normalize peaking grid to 0..255
         if (enablePeaking) {
             val scale = 255f / max(maxEdge, 90f)
             for (i in peakingGrid.indices) {
@@ -284,7 +294,6 @@ class FrameAnalyzer {
             else -> "Center"
         }
 
-        // Enrich primary face with actual face luminance from lumGrid
         val faces = cachedFaces
         val enrichedFaces = if (faces.isNotEmpty()) {
             faces.mapIndexed { idx, f ->
@@ -304,18 +313,30 @@ class FrameAnalyzer {
             emptyList()
         }
 
-        // Calculate backlight delta specifically using real face vs rest of frame when face exists
         val bgDelta = if (cachedFaceAvgLum >= 0) {
             avgLum - cachedFaceAvgLum
         } else {
             topLum - centerLum
         }
 
+        // Suggested highlight-protected EV offset (always conservative so screens/skies never clip)
+        val suggestedEv = when {
+            highlightClipPct >= 10.0 -> -1.3
+            highlightClipPct >= 4.0 || p95Lum >= 235.0 -> -1.0
+            brightScreenOrWindow || avgLum > 165.0 -> -0.7
+            avgLum < 55.0 && !brightScreenOrWindow -> 0.0
+            else -> -0.3
+        }
+
         return mapOf(
             "avgLum" to avgLum,
+            "p95Lum" to p95Lum,
+            "p99Lum" to p99Lum,
+            "brightBlob" to brightScreenOrWindow,
+            "suggestedEv" to suggestedEv,
             "contrast" to stdDev,
-            "highlightClipPct" to (highlights / total) * 100.0,
-            "shadowClipPct" to (shadows / total) * 100.0,
+            "highlightClipPct" to highlightClipPct,
+            "shadowClipPct" to shadowClipPct,
             "estimatedKelvin" to estimatedKelvin,
             "edgeClutterScore" to clutterScore,
             "focusSharpness" to focusSharpness,
@@ -336,6 +357,19 @@ class FrameAnalyzer {
             "gridH" to GRID_H,
             "faces" to enrichedFaces
         )
+    }
+
+    private fun histPercentile(hist: IntArray, total: Int, p: Double): Double {
+        if (total <= 0) return 128.0
+        val target = (total * p).roundToInt().coerceIn(1, total)
+        var acc = 0
+        for (i in hist.indices) {
+            acc += hist[i]
+            if (acc >= target) {
+                return ((i + 0.5) * 256.0 / hist.size).coerceIn(0.0, 255.0)
+            }
+        }
+        return 255.0
     }
 
     private fun sampleRegionLuminance(
@@ -406,9 +440,6 @@ class FrameAnalyzer {
         }
     }
 
-    /**
-     * Stride-safe YUV_420_888 -> NV21 conversion so ML Kit never crashes on OEM padding bytes.
-     */
     private fun yuv420ToNv21(image: Image): ByteArray? {
         val width = image.width
         val height = image.height

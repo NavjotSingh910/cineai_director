@@ -126,6 +126,74 @@ class OfflineCineAI {
     );
   }
 
+  /// One-Tap "AUTO CINEMA" optimizer tuned for ALL Android devices (Samsung FE tablets,
+  /// budget Redmi/Realme/Moto phones, and flagships).
+  /// Keeps factory-calibrated ISP color intact (no green/yellow tint!) and protects bright
+  /// laptop screens/windows from blowing out using Highlight-Priority EV.
+  ProCameraSettings buildAutoCinemaSettings({
+    required LiveTelemetry telemetry,
+    required CameraCapabilities capabilities,
+    required ProCameraSettings current,
+    required bool india50HzGrid,
+    bool lockNow = true,
+  }) {
+    final fps = capabilities.supportedFps.contains(current.fps)
+        ? current.fps
+        : (capabilities.supportedFps.contains(24)
+            ? 24
+            : capabilities.supportedFps.first);
+    final isVeryBright = telemetry.avgLum > 168 || telemetry.p95Lum > 238;
+    final apply50Hz = india50HzGrid && !isVeryBright;
+    final shutterDenom = apply50Hz ? (fps >= 50 ? 100 : 50) : fps * 2;
+    final shutterNs = (1000000000 / shutterDenom).round();
+
+    // Highlight-Priority EV: protects laptop screens, windows & skies even in dark rooms
+    double ev;
+    if (telemetry.highlightClipPct >= 10.0) {
+      ev = -1.3;
+    } else if (telemetry.highlightClipPct >= 3.5 || telemetry.p95Lum >= 235.0) {
+      ev = -1.0;
+    } else if (telemetry.brightBlob || telemetry.avgLum > 160.0) {
+      ev = -0.7;
+    } else if (telemetry.avgLum < 52.0 && !telemetry.brightBlob) {
+      ev = 0.0;
+    } else {
+      ev = -0.3;
+    }
+
+    // Use factory-safe Auto-AE + EV + AWB-Lock on STANDARD/LITE devices (like Tab S9 FE+ & budget phones)
+    // so the device's own calibrated denoiser and Color Correction Matrix produce clean natural output!
+    final useManualSensor =
+        capabilities.deviceTier == 'PRO' && capabilities.supportsManualSensor;
+    final rawIso = telemetry.avgLum < 55
+        ? 800
+        : (telemetry.avgLum > 165 ? 50 : 125);
+    final iso = rawIso.clamp(capabilities.minIso, capabilities.maxIso);
+
+    final wbMode = current.rawSensorWb && capabilities.deviceTier == 'PRO'
+        ? 'manual'
+        : 'auto';
+
+    return current.copyWith(
+      manualMode: useManualSensor ? current.manualMode : false,
+      fps: fps,
+      shutterLabel: '1/${shutterDenom}s',
+      shutterNs: shutterNs,
+      iso: iso,
+      wbMode: wbMode,
+      rawSensorWb: current.rawSensorWb && capabilities.deviceTier == 'PRO',
+      whiteBalanceKelvin: telemetry.estimatedKelvin.clamp(2800, 7200),
+      exposureCompensationEv: ev,
+      aeLocked: lockNow,
+      awbLocked: lockNow,
+      afMode: lockNow ? 'locked' : 'auto',
+      antiFlicker50Hz: apply50Hz,
+      stabilizationOn: true,
+      colorProfile:
+          '${current.lut.fullName} (Safe ${wbMode == "auto" ? "AWB-L" : "${telemetry.estimatedKelvin}K"})',
+    );
+  }
+
   /// Builds a rich 360° Pro Cinematography Plan from Live 360° Pan Scout samples.
   ScenePlan buildPlanFrom360Scout({
     required List<PanSample> samples,
@@ -287,14 +355,18 @@ class OfflineCineAI {
     }
     final shutterNs = (1000000000 / shutterDenom).round();
 
-    // Calculate clamped real hardware ISO
+    // Calculate clamped real hardware ISO & Highlight-Priority EV
     int rawIso;
     double evBias;
     if (isVeryBright) {
       rawIso = 50;
-      evBias = maxHighlightClip > 8 ? -0.7 : -0.3;
+      evBias = maxHighlightClip > 8 ? -1.0 : -0.7;
+    } else if (maxHighlightClip >= 4.0) {
+      // Bright laptop screen / window detected in a mostly normal/dark room
+      rawIso = 125;
+      evBias = -1.0;
     } else if (isLowLight) {
-      rawIso = avgLum < 42 ? 1250 : 640;
+      rawIso = avgLum < 42 ? 1000 : 640;
       evBias = -0.3;
     } else if (isHighContrast) {
       rawIso = 160;
@@ -311,7 +383,7 @@ class OfflineCineAI {
         ? preferredLut
         : (isWarmIndoor
             ? CineLut.warmFilm
-            : (isHighContrast ? CineLut.moody : CineLut.tealOrange));
+            : (isHighContrast ? CineLut.moody : CineLut.natural));
 
     final lens = isBusyRoom
         ? '1x Main or 2x Tele — step closer for natural bokeh'
@@ -319,25 +391,31 @@ class OfflineCineAI {
             ? '1x Main Lens ONLY (widest aperture, cleanest ISO)'
             : '1x Main (26mm) for subjects • 0.5x for establishing reveal');
 
+    // Use Factory-Safe Auto-AE + AWB Preset + Lock on tablets/budget phones (prevents green-yellow tint!)
+    final safeManualExposure =
+        capabilities.deviceTier == 'PRO' && capabilities.supportsManualSensor;
+
     final settings = ProCameraSettings(
-      manualMode: capabilities.supportsManualSensor,
+      manualMode: safeManualExposure,
       fps: fps,
       shutterLabel: '1/${shutterDenom}s',
       shutterNs: shutterNs,
       iso: iso,
-      wbMode: capabilities.supportsManualPostProc ? 'manual' : 'auto',
+      wbMode: 'preset',
+      rawSensorWb: false,
       whiteBalanceKelvin: lockedKelvin,
       tint: 0.0,
       exposureCompensationEv: evBias,
-      afMode: hasFace ? 'auto' : 'auto',
-      aeLocked: !capabilities.supportsManualSensor,
+      afMode: hasFace ? 'auto' : 'locked',
+      aeLocked: !safeManualExposure,
+      awbLocked: true,
       stabilizationOn: true,
       recordQuality:
           recordQuality == '4k' && capabilities.supports4k ? '4k' : '1080p',
       lut: suggestedLut,
       lensRecommendation: lens,
-      focusMode: hasFace ? 'Face AF + Focus Peaking' : 'AF / Manual Peak',
-      colorProfile: '${suggestedLut.fullName} (WB ${lockedKelvin}K)',
+      focusMode: hasFace ? 'Face AF + Focus Peaking' : 'AF-Lock Ready',
+      colorProfile: '${suggestedLut.fullName} (Factory WB ${lockedKelvin}K)',
       antiFlicker50Hz: applyAntiFlicker,
     );
 
@@ -490,12 +568,12 @@ class OfflineCineAI {
       }
     }
 
-    // 3. Highlight Clipping / Exposure Warning
-    if (hasZebras && telemetry.highlightClipPct > 6.0) {
+    // 3. Highlight Clipping / Bright Screen Warning
+    if (hasZebras && (telemetry.highlightClipPct > 3.5 || telemetry.brightBlob)) {
       cues.add(DirectorCue(
         message: manualMode
-            ? 'Highlights clipping ${telemetry.highlightClipPct.round()}% — drop ISO/shutter'
-            : 'Highlights clipping ${telemetry.highlightClipPct.round()}% — drop EV',
+            ? 'Bright highlight (${telemetry.highlightClipPct.round()}%) — lower ISO/shutter or dim screen'
+            : 'Highlights clipping — tap AUTO CINEMA or lower EV',
         severity: 'alert',
         direction: 'down',
       ));

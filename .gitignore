@@ -8,3 +8,4 @@ build/
 android/.gradle/
 android/local.properties
 ios/Pods/
+sample test/

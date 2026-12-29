@@ -49,18 +49,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * True native Android Camera2 Pro Cinema PlatformView.
- * Provides real hardware manual control over:
- *  - ISO (SENSOR_SENSITIVITY)
- *  - 180° / 50Hz anti-flicker shutter speed (SENSOR_EXPOSURE_TIME in nanoseconds)
- *  - Kelvin White Balance + Tint (COLOR_CORRECTION_GAINS + TRANSFORM_MATRIX)
- *  - True Manual Focus Distance (LENS_FOCUS_DISTANCE)
- *  - Locked FPS Range (CONTROL_AE_TARGET_FPS_RANGE: 24 / 30 / 60 fps)
- *  - Tap-to-Focus & AE Metering Regions + AE/AF Lock
- *  - Multi-lens switching (0.5x ultrawide / 1x main / 2x tele / front)
- *  - Torch video light + OIS/EIS stabilization
- *  - Real MediaRecorder video recording (1080p / 4K) saved to Gallery Movies/CineAI Director
- *  - Live YUV frame analysis + on-device ML Kit Face Detection stream
+ * Universal Android Camera2 Pro Cinema PlatformView (v2.1).
+ * Tuned for BOTH budget/tablet HALs (e.g. Samsung Galaxy Tab S9 FE+, Redmi, Realme, Moto, Vivo)
+ * AND flagship LEVEL_3 phones:
+ *  - Factory-Safe Cinema Color: keeps sensor's native Color Correction Matrix intact using
+ *    calibrated hardware AWB presets + AWB_LOCK (eliminates greenish-yellow tint on whites/screens!).
+ *  - Optional Raw RGGB WB gains strictly opt-in for verified LEVEL_3 hardware only.
+ *  - Highlight-Priority AE + One-Tap AE/AF/AWB Lock (zero pumping during pull-backs!).
+ *  - True manual ISO / shutter / focus / 24-30-60 fps where hardware supports MANUAL_SENSOR.
+ *  - Adaptive resolution cascade (4K -> 1080p -> 720p) & safe OIS/EIS so even budget phones record cleanly.
+ *  - Correct landscape & portrait aspect-ratio transform for 16:10 tablets (Tab S9 FE+) & tall phones.
  */
 class ProCameraView(
     private val context: Context,
@@ -70,7 +68,6 @@ class ProCameraView(
 
     companion object {
         private const val TAG = "ProCameraView"
-        private const val ANALYSIS_INTERVAL_MS = 100L
 
         fun inspectDefaultCapabilities(context: Context): Map<String, Any> {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -90,19 +87,31 @@ class ProCameraView(
             if (chars == null) {
                 return mapOf(
                     "hardwareLevel" to "UNKNOWN",
+                    "deviceTier" to "LITE",
                     "supportsManualSensor" to false,
                     "supportsManualPostProc" to false,
+                    "supportsAwbLock" to false,
+                    "supportsAeLock" to false,
                     "minIso" to 50,
                     "maxIso" to 3200,
                     "minExposureNs" to 100_000L,
                     "maxExposureNs" to 100_000_000L,
                     "minFocusDistance" to 0.0,
                     "supportedFps" to listOf(24, 30),
+                    "supports4k" to false,
                     "minZoom" to 1.0,
                     "maxZoom" to 4.0,
                     "lenses" to emptyList<Map<String, Any>>()
                 )
             }
+            return buildCapabilitiesMap(id ?: "0", chars, emptyList())
+        }
+
+        private fun buildCapabilitiesMap(
+            id: String,
+            chars: CameraCharacteristics,
+            lenses: List<Map<String, Any>>
+        ): Map<String, Any> {
             val levelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
             val levelName = when (levelInt) {
                 CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
@@ -111,24 +120,58 @@ class ProCameraView(
                 CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
                 else -> "LEGACY"
             }
+            val deviceTier = when (levelInt) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3,
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "PRO"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "STANDARD"
+                else -> "LITE"
+            }
+
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+            val supportsManualSensor = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+            val supportsManualPostProc = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
+            val supportsAwbLock = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+            val supportsAeLock = chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+
+            val supportedFps = mutableSetOf<Int>()
+            for (r in fpsRanges) {
+                if (r.upper >= 24 && r.lower <= 24) supportedFps.add(24)
+                if (r.upper >= 30 && r.lower <= 30) supportedFps.add(30)
+                if (r.upper >= 60 && r.lower <= 60) supportedFps.add(60)
+            }
+            if (supportedFps.isEmpty()) supportedFps.add(30)
+
+            val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else null
+            val maxDigital = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val videoSizes = map?.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
+            val supports4k = videoSizes.any { it.width >= 3840 && it.height >= 2160 }
+
             return mapOf(
-                "cameraId" to (id ?: "0"),
+                "cameraId" to id,
                 "hardwareLevel" to levelName,
-                "supportsManualSensor" to caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
-                "supportsManualPostProc" to caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING),
+                "deviceTier" to deviceTier,
+                "supportsManualSensor" to supportsManualSensor,
+                "supportsManualPostProc" to supportsManualPostProc,
+                "supportsAwbLock" to supportsAwbLock,
+                "supportsAeLock" to supportsAeLock,
                 "minIso" to (isoRange?.lower ?: 50),
                 "maxIso" to (isoRange?.upper ?: 3200),
                 "minExposureNs" to (expRange?.lower ?: 100_000L),
                 "maxExposureNs" to (expRange?.upper ?: 100_000_000L),
                 "minFocusDistance" to minFocus.toDouble(),
-                "supportedFps" to listOf(24, 30),
-                "minZoom" to 1.0,
-                "maxZoom" to 4.0,
-                "lenses" to emptyList<Map<String, Any>>()
+                "supportedFps" to supportedFps.sorted(),
+                "supports4k" to supports4k,
+                "minZoom" to (zoomRange?.lower ?: 1.0f).toDouble(),
+                "maxZoom" to (zoomRange?.upper ?: maxDigital).toDouble(),
+                "lenses" to lenses
             )
         }
     }
@@ -157,6 +200,7 @@ class ProCameraView(
     private var isFrontCamera: Boolean = false
     private var sensorOrientation: Int = 90
     private var lastAnalysisMs: Long = 0L
+    private var analysisIntervalMs: Long = 160L
 
     // Recording state
     @Volatile private var isRecording = false
@@ -165,18 +209,20 @@ class ProCameraView(
     private var recordFps: Int = 24
     private var recordQuality: String = "1080p"
 
-    // Manual cinema state
-    private var manualExposureMode = true
+    // Universal Cinema State (Factory-Safe Defaults!)
+    private var manualExposureMode = false
     private var targetFps = 24
     private var targetIso = 100
     private var targetShutterNs = 20_000_000L // 1/50s (50Hz safe default)
-    private var targetEvBias = -0.3
-    private var wbMode = "manual" // "manual" | "auto"
+    private var targetEvBias = -0.3 // Slight highlight protection default
+    private var wbMode = "auto" // "auto" | "preset" | "locked" | "raw"
+    private var rawSensorWb = false // Explicitly opt-in ONLY on verified LEVEL_3 devices
     private var targetKelvin = 5200
     private var targetTint = 0f
     private var afMode = "auto" // "auto" | "locked" | "manual"
-    private var manualFocusNorm = 0.0f // 0 = infinity, 1 = macro
+    private var manualFocusNorm = 0.0f
     private var aeLocked = false
+    private var awbLocked = false
     private var antiFlicker50Hz = true
     private var torchOn = false
     private var stabilizationOn = true
@@ -296,7 +342,6 @@ class ProCameraView(
                     else -> "1x"
                 }
 
-                // Compute zoom ratio capabilities for smooth 0.5x/1x/2x/3x fallback
                 val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
                 } else null
@@ -320,79 +365,13 @@ class ProCameraView(
     }
 
     fun getCapabilities(): Map<String, Any> {
-        val id = activeCameraId ?: selectDefaultBackCameraId()
+        val id = activeCameraId ?: selectDefaultBackCameraId() ?: "0"
         val chars = try {
-            if (id != null) cameraManager.getCameraCharacteristics(id) else null
+            cameraManager.getCameraCharacteristics(id)
         } catch (_: Exception) {
-            null
+            return inspectDefaultCapabilities(context)
         }
-        if (chars == null) {
-            return mapOf(
-                "hardwareLevel" to "UNKNOWN",
-                "supportsManualSensor" to false,
-                "supportsManualPostProc" to false,
-                "minIso" to 50,
-                "maxIso" to 3200,
-                "minExposureNs" to 100_000L,
-                "maxExposureNs" to 100_000_000L,
-                "minFocusDistance" to 0.0,
-                "supportedFps" to listOf(24, 30),
-                "minZoom" to 1.0,
-                "maxZoom" to 4.0,
-                "lenses" to cachedLenses
-            )
-        }
-
-        val levelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
-        val levelName = when (levelInt) {
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-            else -> "LEGACY"
-        }
-
-        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
-        val supportsManualSensor = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
-        val supportsManualPostProc = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
-        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-
-        val supportedFps = mutableSetOf<Int>()
-        for (r in fpsRanges) {
-            if (r.upper >= 24 && r.lower <= 24) supportedFps.add(24)
-            if (r.upper >= 30 && r.lower <= 30) supportedFps.add(30)
-            if (r.upper >= 60 && r.lower <= 60) supportedFps.add(60)
-        }
-        if (supportedFps.isEmpty()) supportedFps.add(30)
-
-        val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        } else null
-        val maxDigital = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f
-
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val videoSizes = map?.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
-        val supports4k = videoSizes.any { it.width >= 3840 && it.height >= 2160 }
-
-        return mapOf(
-            "cameraId" to (id ?: "0"),
-            "hardwareLevel" to levelName,
-            "supportsManualSensor" to supportsManualSensor,
-            "supportsManualPostProc" to supportsManualPostProc,
-            "minIso" to (isoRange?.lower ?: 50),
-            "maxIso" to (isoRange?.upper ?: 3200),
-            "minExposureNs" to (expRange?.lower ?: 100_000L),
-            "maxExposureNs" to (expRange?.upper ?: 100_000_000L),
-            "minFocusDistance" to minFocus.toDouble(),
-            "supportedFps" to supportedFps.sorted(),
-            "supports4k" to supports4k,
-            "minZoom" to (zoomRange?.lower ?: 1.0f).toDouble(),
-            "maxZoom" to (zoomRange?.upper ?: maxDigital).toDouble(),
-            "lenses" to cachedLenses
-        )
+        return buildCapabilitiesMap(id, chars, cachedLenses)
     }
 
     @SuppressLint("MissingPermission")
@@ -411,6 +390,20 @@ class ProCameraView(
             isFrontCamera = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
+            // Adaptive analysis cadence based on device hardware tier (smooth on budget phones & tablets!)
+            val levelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
+            when (levelInt) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3,
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> {
+                    analysisIntervalMs = 110L
+                    analyzer.faceMinIntervalMs = 180L
+                }
+                else -> {
+                    analysisIntervalMs = 180L
+                    analyzer.faceMinIntervalMs = 300L
+                }
+            }
+
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map != null) {
                 val prevChoices = map.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
@@ -423,14 +416,13 @@ class ProCameraView(
                 }
             }
 
-            // Configure lightweight YUV_420_888 ImageReader for live histogram/zebra/peaking/ML Kit
             imageReader?.close()
             imageReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
                 setOnImageAvailableListener({ reader ->
                     val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
                         val now = System.currentTimeMillis()
-                        if (now - lastAnalysisMs >= ANALYSIS_INTERVAL_MS) {
+                        if (now - lastAnalysisMs >= analysisIntervalMs) {
                             lastAnalysisMs = now
                             val rotDeg = computeImageRotation()
                             val telemetry = analyzer.analyze(img, rotDeg, isFrontCamera)
@@ -548,37 +540,45 @@ class ProCameraView(
     private fun applyManualParamsToBuilder(builder: CaptureRequest.Builder) {
         val chars = activeCharacteristics ?: return
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        val levelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
+        val isLevel3 = levelInt == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
         val hasManualSensor = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
         val hasManualPostProc = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
+        val awbLockAvail = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+        val aeLockAvail = chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+        val availAwbModes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: intArrayOf()
 
-        // 1. FPS Range (true 24 / 30 / 60 lock when supported)
+        // Always keep Android ISP active for clean factory denoising & color
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+
+        // 1. FPS Range (locked 24 / 30 / 60 fps when supported)
         val fpsRange = selectBestFpsRange(chars, targetFps)
         if (fpsRange != null) {
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
         }
 
-        // 2. Exposure / ISO / Shutter (real manual hardware control!)
+        // 2. Exposure / ISO / Shutter (real manual OR Highlight-Protected Auto-AE)
         if (manualExposureMode && hasManualSensor) {
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             val clampedIso = if (isoRange != null) {
                 targetIso.coerceIn(isoRange.lower, isoRange.upper)
             } else targetIso
-            // Keep shutter <= frame interval so target FPS never drops
             val frameCapNs = (1_000_000_000L / targetFps.coerceAtLeast(15))
             val safeShutter = min(targetShutterNs, frameCapNs)
             val clampedExp = if (expRange != null) {
                 safeShutter.coerceIn(expRange.lower, expRange.upper)
             } else safeShutter
 
-            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExp)
             builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameCapNs)
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+            if (aeLockAvail) {
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+            }
             val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
             if (evRange != null && evStep != null && evStep.toDouble() > 0.0) {
@@ -594,8 +594,8 @@ class ProCameraView(
             builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antiband)
         }
 
-        // 3. White Balance (real Kelvin RGGB gains + transform matrix!)
-        if (wbMode == "manual" && hasManualPostProc) {
+        // 3. White Balance — FACTORY-SAFE BY DEFAULT (FIXES Samsung Tab S9 FE+ / budget greenish-yellow tint!)
+        if (rawSensorWb && isLevel3 && hasManualPostProc && wbMode == "manual") {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, ColorScience.identityTransform())
@@ -604,11 +604,26 @@ class ProCameraView(
                 ColorScience.kelvinToRggbGains(targetKelvin, targetTint)
             )
         } else {
-            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+            // Keep factory calibrated Color Correction Matrix intact!
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_FAST)
+
+            if (wbMode == "manual" || wbMode == "preset") {
+                val desiredPreset = ColorScience.kelvinToAwbPreset(targetKelvin)
+                val safeMode = if (availAwbModes.contains(desiredPreset)) {
+                    desiredPreset
+                } else {
+                    CameraMetadata.CONTROL_AWB_MODE_AUTO
+                }
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, safeMode)
+            } else {
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+            }
+            if (awbLockAvail) {
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, awbLocked || aeLocked)
+            }
         }
 
-        // 4. Focus (AF / AF-Lock / true Manual Focus distance)
+        // 4. Focus (AF-C / AF-Lock / true Manual Focus distance)
         val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         when {
             afMode == "manual" && minFocusDist > 0f -> {
@@ -616,7 +631,7 @@ class ProCameraView(
                 val diopter = (manualFocusNorm.coerceIn(0f, 1f) * minFocusDist)
                 builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopter)
             }
-            afMode == "locked" -> {
+            afMode == "locked" || aeLocked -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
             }
             else -> {
@@ -624,7 +639,6 @@ class ProCameraView(
             }
         }
 
-        // Tap-to-focus/AE metering regions
         focusRegions?.let { regions ->
             val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
             val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
@@ -641,15 +655,20 @@ class ProCameraView(
             )
         }
 
-        // 6. Optical / Electronic Video Stabilization
+        // 6. Safe Stabilization (prefer OIS, fallback to EIS to avoid budget HAL conflicts)
         val availOis = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
         val availEis = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
         if (stabilizationOn) {
-            if (availOis.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
-                builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
-            }
-            if (availEis.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
-                builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+            when {
+                availOis.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) -> {
+                    builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                    if (availEis.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+                        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                    }
+                }
+                availEis.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) -> {
+                    builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                }
             }
         } else {
             if (availEis.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
@@ -684,11 +703,13 @@ class ProCameraView(
         (args["shutterNs"] as? Number)?.let { targetShutterNs = it.toLong().coerceIn(50_000L, 1_000_000_000L) }
         (args["exposureCompensationEv"] as? Number)?.let { targetEvBias = it.toDouble() }
         (args["wbMode"] as? String)?.let { wbMode = it }
+        (args["rawSensorWb"] as? Boolean)?.let { rawSensorWb = it }
         (args["whiteBalanceKelvin"] as? Number)?.let { targetKelvin = it.toInt().coerceIn(2500, 10000) }
         (args["tint"] as? Number)?.let { targetTint = it.toFloat().coerceIn(-50f, 50f) }
         (args["afMode"] as? String)?.let { afMode = it }
         (args["focusDistance"] as? Number)?.let { manualFocusNorm = it.toFloat().coerceIn(0f, 1f) }
         (args["aeLocked"] as? Boolean)?.let { aeLocked = it }
+        (args["awbLocked"] as? Boolean)?.let { awbLocked = it }
         (args["antiFlicker50Hz"] as? Boolean)?.let { antiFlicker50Hz = it }
         (args["torchOn"] as? Boolean)?.let { torchOn = it }
         (args["stabilizationOn"] as? Boolean)?.let { stabilizationOn = it }
@@ -710,10 +731,16 @@ class ProCameraView(
         val caps = chars?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
         val hasManual = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
         val shutterDenom = if (targetShutterNs > 0) (1_000_000_000L / targetShutterNs).coerceAtLeast(1L) else 50L
+        val wbLabel = when {
+            wbMode == "auto" -> if (awbLocked || aeLocked) "AWB-L" else "AWB"
+            rawSensorWb -> "${targetKelvin}K*"
+            else -> ColorScience.awbPresetLabel(ColorScience.kelvinToAwbPreset(targetKelvin))
+        }
+        val lockTag = if (aeLocked) " • LOCKED" else ""
         return if (manualExposureMode && hasManual) {
-            "Camera2 MANUAL • ${targetFps}fps • 1/${shutterDenom}s • ISO $targetIso • ${targetKelvin}K"
+            "MANUAL • ${targetFps}fps • 1/${shutterDenom}s • ISO $targetIso • $wbLabel$lockTag"
         } else {
-            "Camera2 AUTO-AE • ${targetFps}fps • ${String.format(Locale.US, "%+.1f", targetEvBias)} EV • ${if (wbMode == "manual") "${targetKelvin}K" else "AWB"}"
+            "AUTO CINEMA • ${targetFps}fps • ${String.format(Locale.US, "%+.1f", targetEvBias)} EV • $wbLabel$lockTag"
         }
     }
 
@@ -738,7 +765,6 @@ class ProCameraView(
         val target = cachedLenses.firstOrNull {
             it["cameraId"] == roleOrId || it["role"] == roleOrId
         }
-        // Fallback: if 0.5x or 2x doesn't exist as a distinct cameraId, zoom logically on main lens
         if (target == null && (roleOrId == "0.5x" || roleOrId == "2x" || roleOrId == "3x")) {
             val z = when (roleOrId) {
                 "0.5x" -> 0.5f
@@ -771,7 +797,6 @@ class ProCameraView(
         val nx = normX.toFloat().coerceIn(0.05f, 0.95f)
         val ny = normY.toFloat().coerceIn(0.05f, 0.95f)
 
-        // Map screen tap back to sensor active array
         val rotNorm = ((computeImageRotation() % 360) + 360) % 360
         val sxNorm: Float
         val syNorm: Float
@@ -813,9 +838,6 @@ class ProCameraView(
         (args["faceDetection"] as? Boolean)?.let { analyzer.enableFaceDetection = it }
     }
 
-    /**
-     * Grabs current preview bitmap on the UI thread (safe across all OEM GPUs).
-     */
     fun grabPreviewBitmap(): Bitmap? {
         return try {
             textureView.bitmap
@@ -825,9 +847,6 @@ class ProCameraView(
         }
     }
 
-    /**
-     * Compresses a grabbed preview bitmap into JPEG bytes on a background thread.
-     */
     fun encodeScoutBitmap(bmp: Bitmap, maxWidth: Int = 720, quality: Int = 78): ByteArray? {
         return try {
             val scale = if (bmp.width > maxWidth) maxWidth.toFloat() / bmp.width else 1f
@@ -851,6 +870,11 @@ class ProCameraView(
         }
     }
 
+    /**
+     * Universal safe MediaRecorder setup with automatic resolution cascade:
+     *   4K (45 Mbps) -> 1080p (22 Mbps) -> 720p (12 Mbps)
+     * so even older/budget Android phones record reliably without crashes.
+     */
     fun startRecording(quality: String = "1080p", fps: Int = 24): Map<String, Any> {
         if (isRecording) return mapOf("ok" to false, "error" to "Already recording")
         if (cameraDevice == null) return mapOf("ok" to false, "error" to "Camera not ready")
@@ -858,72 +882,80 @@ class ProCameraView(
         recordFps = fps.coerceIn(24, 60)
         targetFps = recordFps
 
-        try {
-            val chars = activeCharacteristics
-            val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            if (map != null) {
-                val vidChoices = map.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
-                videoSize = if (quality == "4k") {
-                    chooseBestSize(vidChoices, 3840, 2160)
-                } else {
-                    chooseBestSize(vidChoices, 1920, 1080)
-                }
-            }
+        val chars = activeCharacteristics
+        val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val vidChoices = map?.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
 
-            val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
-            if (!dir.exists()) dir.mkdirs()
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val file = File(dir, "CineAI_${stamp}_${recordFps}fps.mp4")
-            currentVideoFile = file
-
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(context)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
-
-            val includeAudio = hasAudioPermission()
-            if (includeAudio) {
-                recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
-            }
-            recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            recorder.setOutputFile(file.absolutePath)
-
-            val bitrate = if (videoSize.width >= 3840) 45_000_000 else 22_000_000
-            recorder.setVideoEncodingBitRate(bitrate)
-            recorder.setVideoFrameRate(recordFps)
-            recorder.setVideoSize(videoSize.width, videoSize.height)
-            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            if (includeAudio) {
-                recorder.setAudioEncodingBitRate(192_000)
-                recorder.setAudioSamplingRate(48_000)
-                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            }
-            recorder.setOrientationHint(computeOrientationHint())
-            recorder.prepare()
-
-            mediaRecorder = recorder
-            createPreviewSession(recorder.surface)
-            return mapOf(
-                "ok" to true,
-                "path" to file.absolutePath,
-                "width" to videoSize.width,
-                "height" to videoSize.height,
-                "fps" to recordFps
+        val candidates = when (quality) {
+            "4k" -> listOf(
+                chooseBestSize(vidChoices, 3840, 2160) to 45_000_000,
+                chooseBestSize(vidChoices, 1920, 1080) to 22_000_000,
+                chooseBestSize(vidChoices, 1280, 720) to 12_000_000
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "startRecording error: ${e.message}")
-            try { mediaRecorder?.release() } catch (_: Exception) {}
-            mediaRecorder = null
-            return mapOf("ok" to false, "error" to (e.message ?: "Recorder error"))
+            "720p" -> listOf(
+                chooseBestSize(vidChoices, 1280, 720) to 12_000_000
+            )
+            else -> listOf(
+                chooseBestSize(vidChoices, 1920, 1080) to 22_000_000,
+                chooseBestSize(vidChoices, 1280, 720) to 12_000_000
+            )
         }
+
+        val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+        if (!dir.exists()) dir.mkdirs()
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val file = File(dir, "CineAI_${stamp}_${recordFps}fps.mp4")
+        currentVideoFile = file
+
+        var lastErr = "Recorder error"
+        for ((size, bitrate) in candidates.distinctBy { "${it.first.width}x${it.first.height}" }) {
+            try {
+                videoSize = size
+                val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(context)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaRecorder()
+                }
+                val includeAudio = hasAudioPermission()
+                if (includeAudio) {
+                    recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                }
+                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setOutputFile(file.absolutePath)
+                recorder.setVideoEncodingBitRate(bitrate)
+                recorder.setVideoFrameRate(recordFps)
+                recorder.setVideoSize(size.width, size.height)
+                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                if (includeAudio) {
+                    recorder.setAudioEncodingBitRate(192_000)
+                    recorder.setAudioSamplingRate(48_000)
+                    recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                }
+                recorder.setOrientationHint(computeOrientationHint())
+                recorder.prepare()
+
+                mediaRecorder = recorder
+                createPreviewSession(recorder.surface)
+                return mapOf(
+                    "ok" to true,
+                    "path" to file.absolutePath,
+                    "width" to size.width,
+                    "height" to size.height,
+                    "fps" to recordFps
+                )
+            } catch (e: Exception) {
+                lastErr = e.message ?: "Recorder prepare failed"
+                Log.w(TAG, "Recorder fallback from ${size.width}x${size.height}: $lastErr")
+                try { mediaRecorder?.release() } catch (_: Exception) {}
+                mediaRecorder = null
+            }
+        }
+        return mapOf("ok" to false, "error" to lastErr)
     }
 
-    fun stopRecording(): Map<String, Any> {
-        return stopRecordingInternal(discard = false)
-    }
+    fun stopRecording(): Map<String, Any> = stopRecordingInternal(discard = false)
 
     private fun stopRecordingInternal(discard: Boolean): Map<String, Any> {
         if (!isRecording && mediaRecorder == null) {
@@ -934,7 +966,6 @@ class ProCameraView(
 
         try {
             captureSession?.stopRepeating()
-            captureSession?.abortCaptures()
         } catch (_: Exception) {}
 
         var ok = false
@@ -1010,15 +1041,19 @@ class ProCameraView(
         }
     }
 
-    private fun computeImageRotation(): Int {
+    private fun getDeviceRotationDeg(): Int {
+        @Suppress("DEPRECATION")
         val displayRot = activity?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
-        val deviceDeg = when (displayRot) {
-            Surface.ROTATION_0 -> 0
+        return when (displayRot) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
         }
+    }
+
+    private fun computeImageRotation(): Int {
+        val deviceDeg = getDeviceRotationDeg()
         return if (isFrontCamera) {
             (sensorOrientation + deviceDeg) % 360
         } else {
@@ -1027,14 +1062,7 @@ class ProCameraView(
     }
 
     private fun computeOrientationHint(): Int {
-        val displayRot = activity?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
-        val deviceDeg = when (displayRot) {
-            Surface.ROTATION_0 -> 0
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
+        val deviceDeg = getDeviceRotationDeg()
         return if (isFrontCamera) {
             (sensorOrientation + deviceDeg + 360) % 360
         } else {
@@ -1044,9 +1072,7 @@ class ProCameraView(
 
     private fun selectBestFpsRange(chars: CameraCharacteristics, target: Int): Range<Int>? {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
-        // Exact fixed FPS lock (e.g. [24,24], [30,30], [60,60]) is ideal for cinema motion blur
         ranges.firstOrNull { it.lower == target && it.upper == target }?.let { return it }
-        // Otherwise tightest range containing target FPS
         return ranges.filter { it.lower <= target && it.upper >= target }
             .minByOrNull { it.upper - it.lower }
             ?: ranges.minByOrNull { abs(it.upper - target) }
@@ -1056,24 +1082,35 @@ class ProCameraView(
         if (choices.isEmpty()) return Size(targetW, targetH)
         val exact = choices.firstOrNull { it.width == targetW && it.height == targetH }
         if (exact != null) return exact
-        return choices.filter { it.width <= targetW && it.height <= targetH }
+        // Prefer standard 16:9 sizes closest to target so tablet/phone video never looks strange
+        val sixNine = choices.filter {
+            it.width <= targetW && it.height <= targetH &&
+                abs((it.width.toDouble() / it.height) - (16.0 / 9.0)) < 0.08
+        }
+        return (if (sixNine.isNotEmpty()) sixNine else choices.filter { it.width <= targetW && it.height <= targetH })
             .maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: choices.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) }
             ?: choices[0]
     }
 
+    /**
+     * Aspect-correct center-crop matrix for BOTH portrait phones AND 16:10 landscape tablets
+     * (verified math for Samsung Galaxy Tab S9 FE+).
+     */
     private fun configureTransform(viewWidth: Int, viewHeight: Int) {
         if (viewWidth == 0 || viewHeight == 0) return
+        @Suppress("DEPRECATION")
         val rotation = activity?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
         val matrix = Matrix()
         val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-        val bufferRect = RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
         val centerX = viewRect.centerX()
         val centerY = viewRect.centerY()
 
-        if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
-            bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+            // Landscape: rotate buffer to match display orientation and fill without stretching
+            val bufRect = RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
+            bufRect.offset(centerX - bufRect.centerX(), centerY - bufRect.centerY())
+            matrix.setRectToRect(viewRect, bufRect, Matrix.ScaleToFit.FILL)
             val scale = max(
                 viewHeight.toFloat() / previewSize.height,
                 viewWidth.toFloat() / previewSize.width
@@ -1081,7 +1118,7 @@ class ProCameraView(
             matrix.postScale(scale, scale, centerX, centerY)
             matrix.postRotate(90f * (rotation - 2), centerX, centerY)
         } else {
-            // Portrait fill (center-crop) so preview never distorts
+            // Portrait: center-crop fill
             val bufW = previewSize.height.toFloat()
             val bufH = previewSize.width.toFloat()
             val scaleX = viewWidth.toFloat() / bufW

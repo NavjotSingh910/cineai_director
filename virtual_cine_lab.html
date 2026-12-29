@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CineAI Director v2.1 — Virtual Test Lab</title>
+<style>
+  :root {
+    --bg: #080a0d; --card: #12161f; --accent: #ffb020; --ok: #10b981;
+    --cyan: #38bdf8; --red: #ef4444; --text: #f3f4f6; --muted: #9ca3af;
+  }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 18px; background: #0e1118; border-bottom: 1px solid #1f2937;
+    flex-wrap: wrap; gap: 10px;
+  }
+  .brand { font-weight: 800; letter-spacing: 0.6px; color: var(--accent); }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, label.btn {
+    background: #1b2230; color: var(--text); border: 1px solid #334155;
+    padding: 7px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: 0.15s;
+  }
+  button.active { background: var(--accent); color: #000; border-color: var(--accent); }
+  button.auto-btn { background: var(--ok); color: #000; border-color: var(--ok); }
+  main { display: grid; grid-template-columns: 1fr 310px; gap: 14px; padding: 14px; max-width: 1280px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .stage {
+    position: relative; background: #000; border-radius: 16px; overflow: hidden;
+    border: 1px solid #263042; aspect-ratio: 16/9; display: flex; align-items: center; justify-content: center;
+  }
+  canvas#view { width: 100%; height: 100%; display: block; object-fit: contain; }
+  .hud-top {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none;
+  }
+  .cue {
+    background: rgba(0,0,0,0.75); border: 1px solid var(--accent); color: var(--accent);
+    padding: 6px 10px; border-radius: 10px; font-size: 12px; font-weight: 700;
+  }
+  .cue.ok { border-color: var(--ok); color: var(--ok); background: rgba(6,78,59,0.75); }
+  .cue.alert { border-color: var(--red); color: #fca5a5; background: rgba(127,29,29,0.8); }
+  .hist-box {
+    background: rgba(0,0,0,0.72); border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 8px; padding: 4px; width: 148px;
+  }
+  canvas#hist { width: 100%; height: 48px; display: block; }
+  .panel { background: var(--card); border: 1px solid #222a3a; border-radius: 16px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+  .metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .metric { background: #0c0f16; border: 1px solid #1e2636; border-radius: 10px; padding: 8px; }
+  .metric span { display: block; font-size: 10px; color: var(--muted); }
+  .metric strong { font-size: 15px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  select { background: #0c0f16; color: var(--text); border: 1px solid #334155; padding: 6px 8px; border-radius: 8px; width: 100%; }
+  .tip { background: #0e1726; border-left: 3px solid var(--cyan); padding: 9px 10px; border-radius: 8px; font-size: 12px; line-height: 1.4; color: #dbeafe; }
+  .hint { color: var(--muted); font-size: 11px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">🎬 CineAI Director v2.1 — Virtual Test Lab</div>
+  <div class="controls">
+    <label class="btn">Load Test Video (.mp4)<input id="fileInput" type="file" accept="video/*,image/*" hidden /></label>
+    <button id="btnCam">Use Webcam</button>
+    <button id="btnAuto" class="auto-btn">✨ AUTO CINEMA</button>
+    <button id="btnZeb" class="active">ZEB</button>
+    <button id="btnPeak">PEAK</button>
+    <button id="btnGrid" class="active">GRID</button>
+    <button id="btnLock">LOCK</button>
+  </div>
+</header>
+
+<main>
+  <div>
+    <div class="stage">
+      <canvas id="view" width="960" height="540"></canvas>
+      <div class="hud-top">
+        <div id="cue" class="cue">Load your .mp4 sample or click Use Webcam</div>
+        <div class="hist-box">
+          <canvas id="hist" width="140" height="48"></canvas>
+          <div class="row" style="font-size:9px; color:#cbd5e1;">
+            <span>RGB HIST</span><span id="clipBadge">CLIP 0%</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="hint">Tip: Load <code>sample test/video_2026-12-29_22-21-42.mp4</code> to compare raw vs Highlight-Priority v2.1 AUTO CINEMA instantly!</p>
+  </div>
+
+  <aside class="panel">
+    <div class="metric-grid">
+      <div class="metric"><span>AVG LUMA</span><strong id="mAvg">--</strong></div>
+      <div class="metric"><span>P95 HIGHLIGHTS</span><strong id="mP95">--</strong></div>
+      <div class="metric"><span>EST. KELVIN</span><strong id="mK">--</strong></div>
+      <div class="metric"><span>CLUTTER</span><strong id="mClut">--</strong></div>
+    </div>
+
+    <div>
+      <div class="row"><span>Exposure (EV)</span><strong id="vEv">0.0 EV</strong></div>
+      <input id="sEv" type="range" min="-2.0" max="1.5" step="0.1" value="0.0" />
+    </div>
+    <div>
+      <div class="row"><span>Warmth / Tint Fix</span><strong id="vWb">0</strong></div>
+      <input id="sWb" type="range" min="-40" max="40" step="1" value="0" />
+    </div>
+    <div>
+      <div class="row"><span>Zebra Threshold</span><strong id="vZeb">91%</strong></div>
+      <input id="sZeb" type="range" min="80" max="98" step="1" value="91" />
+    </div>
+    <div>
+      <div class="row" style="margin-bottom:4px;"><span>Preview LUT</span></div>
+      <select id="lut">
+        <option value="natural">Natural Rec.709 (Factory Safe)</option>
+        <option value="warm">Warm Film</option>
+        <option value="teal">Teal &amp; Orange</option>
+        <option value="moody">Moody Cinema</option>
+        <option value="kodak">Vintage 2383</option>
+      </select>
+    </div>
+
+    <div class="tip" id="directorTip">
+      <strong>Director Coach:</strong> Waiting for video/webcam frame…
+    </div>
+  </aside>
+</main>
+
+<video id="vid" playsinline loop muted crossorigin="anonymous" style="display:none"></video>
+<canvas id="work" width="160" height="90" style="display:none"></canvas>
+
+<script>
+const vid = document.getElementById('vid');
+const view = document.getElementById('view');
+const ctx = view.getContext('2d');
+const work = document.getElementById('work');
+const wctx = work.getContext('2d', { willReadFrequently: true });
+const histC = document.getElementById('hist');
+const hctx = histC.getContext('2d');
+
+let showZeb = true, showPeak = false, showGrid = true, locked = false;
+let ev = 0.0, wbShift = 0, zebPct = 91, lut = 'natural';
+let hasSource = false, isImage = false, loadedImg = null;
+let lastStats = { avg: 120, p95: 185, clip: 0, kelvin: 5200, clutter: 30 };
+
+const btnZeb = document.getElementById('btnZeb');
+const btnPeak = document.getElementById('btnPeak');
+const btnGrid = document.getElementById('btnGrid');
+const btnLock = document.getElementById('btnLock');
+
+btnZeb.onclick = () => { showZeb = !showZeb; btnZeb.classList.toggle('active', showZeb); };
+btnPeak.onclick = () => { showPeak = !showPeak; btnPeak.classList.toggle('active', showPeak); };
+btnGrid.onclick = () => { showGrid = !showGrid; btnGrid.classList.toggle('active', showGrid); };
+btnLock.onclick = () => { locked = !locked; btnLock.classList.toggle('active', locked); btnLock.textContent = locked ? 'LOCKED' : 'LOCK'; };
+
+document.getElementById('sEv').oninput = e => { ev = parseFloat(e.target.value); document.getElementById('vEv').textContent = (ev >= 0 ? '+' : '') + ev.toFixed(1) + ' EV'; };
+document.getElementById('sWb').oninput = e => { wbShift = parseInt(e.target.value, 10); document.getElementById('vWb').textContent = wbShift; };
+document.getElementById('sZeb').oninput = e => { zebPct = parseInt(e.target.value, 10); document.getElementById('vZeb').textContent = zebPct + '%'; };
+document.getElementById('lut').onchange = e => { lut = e.target.value; };
+
+document.getElementById('btnAuto').onclick = () => {
+  const s = lastStats;
+  let newEv = -0.3;
+  if (s.clip >= 10) newEv = -1.3;
+  else if (s.clip >= 3.5 || s.p95 >= 235) newEv = -1.0;
+  else if (s.p95 >= 220 || s.avg > 165) newEv = -0.7;
+  else if (s.avg < 55) newEv = 0.0;
+  ev = newEv;
+  document.getElementById('sEv').value = ev;
+  document.getElementById('vEv').textContent = (ev >= 0 ? '+' : '') + ev.toFixed(1) + ' EV';
+  locked = true; btnLock.classList.add('active'); btnLock.textContent = 'LOCKED';
+};
+
+document.getElementById('fileInput').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const url = URL.createObjectURL(f);
+  if (f.type.startsWith('image/')) {
+    isImage = true;
+    loadedImg = new Image();
+    loadedImg.onload = () => { hasSource = true; };
+    loadedImg.src = url;
+  } else {
+    isImage = false;
+    vid.src = url;
+    vid.play().then(() => { hasSource = true; });
+  }
+};
+
+document.getElementById('btnCam').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    isImage = false;
+    vid.srcObject = stream;
+    await vid.play();
+    hasSource = true;
+  } catch (err) {
+    alert('Webcam error: ' + err.message);
+  }
+};
+
+function cssFilter() {
+  const bright = Math.pow(2, ev * 0.65);
+  let extra = '';
+  if (lut === 'warm') extra = ' sepia(0.18) saturate(1.12) contrast(1.06)';
+  if (lut === 'teal') extra = ' contrast(1.12) saturate(1.22) hue-rotate(-6deg)';
+  if (lut === 'moody') extra = ' contrast(1.15) saturate(0.84) brightness(0.92)';
+  if (lut === 'kodak') extra = ' sepia(0.22) contrast(1.10) saturate(1.08)';
+  const hue = wbShift * 0.45;
+  return `brightness(${bright.toFixed(2)}) hue-rotate(${hue}deg)${extra}`;
+}
+
+function tick() {
+  requestAnimationFrame(tick);
+  if (!hasSource) return;
+  const src = isImage ? loadedImg : vid;
+  if (!isImage && vid.readyState < 2) return;
+
+  // Draw graded frame to viewfinder
+  ctx.filter = cssFilter();
+  ctx.drawImage(src, 0, 0, view.width, view.height);
+  ctx.filter = 'none';
+
+  // Analyze low-res copy
+  wctx.filter = cssFilter();
+  wctx.drawImage(src, 0, 0, work.width, work.height);
+  wctx.filter = 'none';
+  const img = wctx.getImageData(0, 0, work.width, work.height).data;
+  const W = work.width, H = work.height, N = W * H;
+
+  const lHist = new Int32Array(64), rHist = new Int32Array(64), gHist = new Int32Array(64), bHist = new Int32Array(64);
+  const lum = new Float32Array(N);
+  let sumL = 0, sumR = 0, sumB = 0, hi = 0;
+
+  for (let i = 0; i < N; i++) {
+    const r = img[i*4], g = img[i*4+1], b = img[i*4+2];
+    const y = 0.2126*r + 0.7152*g + 0.0722*b;
+    lum[i] = y; sumL += y; sumR += r; sumB += b;
+    lHist[(y * 64 / 256) | 0]++; rHist[(r * 64 / 256) | 0]++;
+    gHist[(g * 64 / 256) | 0]++; bHist[(b * 64 / 256) | 0]++;
+    if (y >= 238) hi++;
+  }
+
+  let acc = 0, p95 = 200;
+  for (let i = 0; i < 64; i++) { acc += lHist[i]; if (acc >= N * 0.95) { p95 = Math.round((i + 0.5) * 4); break; } }
+  const avg = sumL / N;
+  const clip = (hi / N) * 100;
+  const rb = Math.max(1, sumR / N) / Math.max(1, sumB / N);
+  const kelvin = Math.round(Math.min(7500, Math.max(2800, 5600 / Math.pow(rb, 0.78))) / 100) * 100;
+
+  // Zebra stripes + focus peaking overlay
+  const zThresh = (zebPct / 100) * 255;
+  const sx = view.width / W, sy = view.height / H;
+  let edges = 0;
+  if (showZeb) {
+    ctx.fillStyle = 'rgba(255, 176, 32, 0.45)';
+    for (let y = 0; y < H; y += 3) {
+      for (let x = 0; x < W; x += 3) {
+        if (lum[y * W + x] >= zThresh) ctx.fillRect(x * sx, y * sy, sx * 2.5, sy * 1.4);
+      }
+    }
+  }
+  for (let y = 1; y < H - 1; y += 2) {
+    for (let x = 1; x < W - 1; x += 2) {
+      const gx = -lum[(y-1)*W+x-1] + lum[(y-1)*W+x+1] - 2*lum[y*W+x-1] + 2*lum[y*W+x+1] - lum[(y+1)*W+x-1] + lum[(y+1)*W+x+1];
+      const gy = -lum[(y-1)*W+x-1] - 2*lum[(y-1)*W+x] - lum[(y-1)*W+x+1] + lum[(y+1)*W+x-1] + 2*lum[(y+1)*W+x] + lum[(y+1)*W+x+1];
+      const mag = Math.hypot(gx, gy);
+      if (mag > 48) edges++;
+      if (showPeak && mag > 95) {
+        ctx.fillStyle = 'rgba(34,255,136,0.55)';
+        ctx.fillRect(x * sx, y * sy, sx * 1.6, sy * 1.6);
+      }
+    }
+  }
+  const clutter = Math.min(100, (edges / (N / 4)) * 185);
+  lastStats = { avg, p95, clip, kelvin, clutter };
+
+  // Thirds Grid
+  if (showGrid) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(view.width/3, 0); ctx.lineTo(view.width/3, view.height);
+    ctx.moveTo(view.width*2/3, 0); ctx.lineTo(view.width*2/3, view.height);
+    ctx.moveTo(0, view.height/3); ctx.lineTo(view.width, view.height/3);
+    ctx.moveTo(0, view.height*2/3); ctx.lineTo(view.width, view.height*2/3);
+    ctx.stroke();
+  }
+
+  // Histogram
+  hctx.clearRect(0, 0, histC.width, histC.height);
+  const drawC = (arr, col) => {
+    let pk = 1; for (let i = 0; i < 64; i++) if (arr[i] > pk) pk = arr[i];
+    hctx.strokeStyle = col; hctx.lineWidth = 1.3; hctx.beginPath();
+    for (let i = 0; i < 64; i++) {
+      const px = (i / 63) * histC.width, py = histC.height - (arr[i] / pk) * histC.height;
+      if (i === 0) hctx.moveTo(px, py); else hctx.lineTo(px, py);
+    }
+    hctx.stroke();
+  };
+  drawC(rHist, 'rgba(239,68,68,0.85)');
+  drawC(gHist, 'rgba(34,197,94,0.85)');
+  drawC(bHist, 'rgba(59,130,246,0.9)');
+
+  // Metrics & AR Cue
+  document.getElementById('mAvg').textContent = Math.round(avg);
+  document.getElementById('mP95').textContent = p95;
+  document.getElementById('mK').textContent = kelvin + 'K';
+  document.getElementById('mClut').textContent = Math.round(clutter) + '%';
+  document.getElementById('clipBadge').textContent = 'CLIP ' + clip.toFixed(1) + '%';
+
+  const cue = document.getElementById('cue');
+  const tip = document.getElementById('directorTip');
+  if (clip >= 3.5 || p95 >= 235) {
+    cue.className = 'cue alert';
+    cue.textContent = `⚠ Bright highlight/screen clipping (${clip.toFixed(1)}%) — click AUTO CINEMA`;
+    tip.innerHTML = '<strong>Director Coach:</strong> High-contrast bright screen/window detected! Dim laptop screen to ~40%, click <b>AUTO CINEMA</b> to pull EV to -1.0, and hit <b>LOCK</b> before pulling back.';
+  } else if (avg < 55) {
+    cue.className = 'cue';
+    cue.textContent = 'Low light — stay on 1x lens & move slowly';
+    tip.innerHTML = '<strong>Director Coach:</strong> Indoor low light detected. Keep 50Hz anti-flicker ON (1/50s) and add a soft lamp at 45°.';
+  } else {
+    cue.className = 'cue ok';
+    cue.textContent = `✓ CINEMA READY • ${kelvin}K • ${locked ? 'LOCKED' : 'Tap LOCK'}`;
+    tip.innerHTML = clutter > 45
+      ? '<strong>Director Coach:</strong> Clean exposure! Background clutter is slightly busy — shift 20° right or pull closer for cleaner framing.'
+      : '<strong>Director Coach:</strong> Balanced exposure & clean background! Do a slow 4-second push-in with locked exposure.';
+  }
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

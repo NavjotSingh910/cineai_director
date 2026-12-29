@@ -87,18 +87,22 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   bool _permissionsGranted = false;
   CameraCapabilities _caps = const CameraCapabilities();
   ProCameraSettings _settings = const ProCameraSettings(
-    manualMode: true,
+    manualMode: false,
     fps: 24,
     shutterLabel: '1/50s',
     shutterNs: 20000000,
     iso: 100,
-    wbMode: 'manual',
+    wbMode: 'auto',
+    rawSensorWb: false,
     whiteBalanceKelvin: 5200,
     exposureCompensationEv: -0.3,
+    aeLocked: false,
+    awbLocked: false,
     lensRecommendation: '1x Main',
-    focusMode: 'AF / Peak',
-    colorProfile: 'Natural Rec.709',
+    focusMode: 'AF-C / Lock',
+    colorProfile: 'Natural Rec.709 (Factory Safe)',
   );
+  bool _proControlsExpanded = false;
   String _activeLens = '1x';
   String _hwStatus = 'Initializing Camera2 Pro...';
 
@@ -218,12 +222,14 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     setState(() {
       _caps = caps;
       _settings = _settings.copyWith(
-        manualMode: caps.supportsManualSensor,
-        wbMode: caps.supportsManualPostProc ? 'manual' : 'auto',
+        // Default to Factory-Safe Auto Cinema so Samsung FE / budget phones look clean immediately!
+        manualMode: false,
+        wbMode: 'auto',
+        rawSensorWb: false,
+        fps: caps.supportedFps.contains(24) ? 24 : caps.supportedFps.first,
       );
-      _hwStatus = caps.supportsManualSensor
-          ? 'Camera2 ${caps.hardwareLevel} • TRUE MANUAL READY'
-          : 'Camera2 ${caps.hardwareLevel} • AUTO-AE PRO READY';
+      _hwStatus =
+          'Camera2 ${caps.hardwareLevel} (${caps.deviceTier}) • FACTORY-SAFE COLOR READY';
     });
 
     await _hw.resumeCamera();
@@ -275,6 +281,41 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     if (mounted) {
       setState(() => _hwStatus = msg);
     }
+  }
+
+  /// One-Tap AUTO CINEMA: Sets Highlight-Priority EV, Factory-Safe WB Lock, 50Hz Anti-Flicker,
+  /// 24fps cadence, and locks exposure/focus so pull-backs never flicker or turn green.
+  Future<void> _applyAutoCinema() async {
+    HapticFeedback.mediumImpact();
+    final tuned = _offlineAI.buildAutoCinemaSettings(
+      telemetry: _telemetry,
+      capabilities: _caps,
+      current: _settings,
+      india50HzGrid: _india50Hz,
+      lockNow: true,
+    );
+    setState(() => _settings = tuned);
+    await _applyCurrentSettings();
+    if (_voiceEnabled) {
+      _voice.speak(
+        'Auto Cinema locked at ${tuned.exposureCompensationEv.toStringAsFixed(1)} EV, ${tuned.fps} fps.',
+        force: true,
+      );
+    }
+  }
+
+  /// One-Tap AE/AF/AWB LOCK toggle right on the viewfinder rail.
+  Future<void> _toggleExposureLock() async {
+    HapticFeedback.selectionClick();
+    final nextLock = !_settings.aeLocked;
+    setState(() {
+      _settings = _settings.copyWith(
+        aeLocked: nextLock,
+        awbLocked: nextLock,
+        afMode: nextLock ? 'locked' : 'auto',
+      );
+    });
+    await _applyCurrentSettings();
   }
 
   // --- LIVE 360° PAN SCOUT ---
@@ -628,10 +669,32 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
+                        if (_caps.deviceTier == 'PRO' &&
+                            _caps.supportsManualPostProc)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Advanced Raw Sensor WB (LEVEL_3)'),
+                            subtitle: const Text(
+                              'OFF recommended for natural color on Samsung/budget devices',
+                              style: TextStyle(
+                                  fontSize: 12, color: Colors.white60),
+                            ),
+                            value: _settings.rawSensorWb,
+                            activeColor: const Color(0xFFFFB020),
+                            onChanged: (v) {
+                              setModal(() => _settings = _settings.copyWith(
+                                  rawSensorWb: v,
+                                  wbMode: v ? 'manual' : 'preset'));
+                              setState(() {});
+                              _applyCurrentSettings();
+                            },
+                          ),
                         const Text('Video Resolution',
                             style: TextStyle(fontSize: 14)),
                         SegmentedButton<String>(
                           segments: [
+                            const ButtonSegment(
+                                value: '720p', label: Text('720p')),
                             const ButtonSegment(
                                 value: '1080p', label: Text('1080p')),
                             ButtonSegment(
@@ -708,8 +771,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                         border: Border.all(color: Colors.white12),
                       ),
                       child: Text(
-                        'Camera2 Level: ${_caps.hardwareLevel}  •  Manual Sensor: ${_caps.supportsManualSensor ? "YES" : "NO"}\n'
-                        'Manual WB Gains: ${_caps.supportsManualPostProc ? "YES" : "NO"}  •  ISO: ${_caps.minIso}–${_caps.maxIso}\n'
+                        'Camera2 Level: ${_caps.hardwareLevel} (${_caps.deviceTier})  •  Manual Sensor: ${_caps.supportsManualSensor ? "YES" : "NO"}\n'
+                        'AE/AWB Lock: ${_caps.supportsAeLock ? "YES" : "NO"}/${_caps.supportsAwbLock ? "YES" : "NO"}  •  ISO: ${_caps.minIso}–${_caps.maxIso}\n'
                         'FPS: ${_caps.supportedFps.join("/")}  •  4K: ${_caps.supports4k ? "YES" : "NO"}  •  Lenses: ${_caps.lenses.length}',
                         style: const TextStyle(
                             fontSize: 11, color: Colors.white70, height: 1.45),
@@ -1258,6 +1321,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                             top: 14,
                             child: Column(
                               children: [
+                                _railToggle('LOCK', _settings.aeLocked,
+                                    _toggleExposureLock),
                                 _railToggle('ZEB', _showZebras, () {
                                   setState(() => _showZebras = !_showZebras);
                                   _syncAnalysisConfig();
@@ -1396,53 +1461,123 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          // Lens Switcher Pills
+                          // One-Tap Beginner Simple Bar: AUTO CINEMA | Lens Pills | PRO Wheels Toggle
                           if (_activeWheel == _WheelControl.none && !_isScouting)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 8),
-                              child: Row(
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
-                                children: ['0.5x', '1x', '2x', 'front']
-                                    .map((role) {
-                                  final active = _activeLens == role;
-                                  return GestureDetector(
-                                    onTap: () => _switchLens(role),
+                                children: [
+                                  GestureDetector(
+                                    onTap: _applyAutoCinema,
                                     child: Container(
-                                      margin: const EdgeInsets.symmetric(
-                                          horizontal: 4),
+                                      margin: const EdgeInsets.only(right: 8),
                                       padding: const EdgeInsets.symmetric(
-                                          horizontal: 11, vertical: 4),
+                                          horizontal: 11, vertical: 5),
                                       decoration: BoxDecoration(
-                                        color: active
+                                        color: const Color(0xFF10B981)
+                                            .withOpacity(0.9),
+                                        borderRadius: BorderRadius.circular(14),
+                                      ),
+                                      child: const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(Icons.auto_awesome,
+                                              size: 12, color: Colors.black),
+                                          SizedBox(width: 4),
+                                          Text(
+                                            'AUTO CINEMA',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
+                                              color: Colors.black,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  ...['0.5x', '1x', '2x', 'front'].map((role) {
+                                    final active = _activeLens == role;
+                                    return GestureDetector(
+                                      onTap: () => _switchLens(role),
+                                      child: Container(
+                                        margin: const EdgeInsets.symmetric(
+                                            horizontal: 3),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 9, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: active
+                                              ? const Color(0xFFFFB020)
+                                              : Colors.black.withOpacity(0.65),
+                                          borderRadius:
+                                              BorderRadius.circular(14),
+                                          border: Border.all(
+                                            color: active
+                                                ? const Color(0xFFFFB020)
+                                                : Colors.white24,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          role == 'front' ? 'FLIP' : role,
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.bold,
+                                            color: active
+                                                ? Colors.black
+                                                : Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                  GestureDetector(
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      setState(() => _proControlsExpanded =
+                                          !_proControlsExpanded);
+                                    },
+                                    child: Container(
+                                      margin: const EdgeInsets.only(left: 8),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10, vertical: 5),
+                                      decoration: BoxDecoration(
+                                        color: _proControlsExpanded
                                             ? const Color(0xFFFFB020)
+                                                .withOpacity(0.25)
                                             : Colors.black.withOpacity(0.65),
                                         borderRadius: BorderRadius.circular(14),
                                         border: Border.all(
-                                          color: active
+                                          color: _proControlsExpanded
                                               ? const Color(0xFFFFB020)
                                               : Colors.white24,
                                         ),
                                       ),
                                       child: Text(
-                                        role == 'front' ? 'FLIP' : role,
+                                        'PRO',
                                         style: TextStyle(
-                                          fontSize: 10.5,
+                                          fontSize: 10,
                                           fontWeight: FontWeight.bold,
-                                          color: active
-                                              ? Colors.black
-                                              : Colors.white,
+                                          color: _proControlsExpanded
+                                              ? const Color(0xFFFFB020)
+                                              : Colors.white70,
                                         ),
                                       ),
                                     ),
-                                  );
-                                }).toList(),
+                                  ),
+                                ],
+                                ),
                               ),
                             ),
 
                           // Expandable Pro Tactile Wheel Slider
                           _buildActiveWheel(),
 
-                          // Blackmagic-style Clickable Telemetry Strip
+                          // Blackmagic-style Clickable Telemetry Strip (shown when PRO is expanded or a wheel is active)
+                          if (_proControlsExpanded ||
+                              _activeWheel != _WheelControl.none)
                           Container(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 4, vertical: 5),

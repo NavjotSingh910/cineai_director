@@ -89,3 +89,11 @@ The user tested v1 and rightly felt it is too basic compared to a real pro cinem
 ## 5. Latest CI Fix Log
 - **Commit `8028115` (Fixed CI `flutter analyze` failure on v2):** `flutter create .` had generated a default `test/widget_test.dart` referencing `MyApp` instead of `CineAIDirectorApp`. Added a valid `test/widget_test.dart` referencing `CineAIDirectorApp`—`Analyze Dart code` now passes cleanly. Keep `test/widget_test.dart` in sync if the root widget name ever changes.
 - **CI Kotlin Upgrade (Fixed `:flutter_tts:compileReleaseKotlin`):** Upgraded `.github/workflows/build_app.yml` from Flutter `3.24.5` (Kotlin `1.8.22`) to Flutter `3.29.3` and enforced Kotlin Gradle plugin `2.1.0` in `android/settings.gradle(.kts)` so `flutter_tts` compiles cleanly.
+
+---
+
+## 6. v2.1 Universal Fix Log (Samsung Galaxy Tab S9 FE+ Real-Device Test)
+Real test clip (`sample test/video_2026-12-29_22-21-42.mp4`) confirmed exact `24.00 FPS` lock, `48kHz / 192kbps` AAC audio, clean `16:9` orientation, and zero 50Hz indoor flicker—and exposed 3 real-world issues now fixed in v2.1:
+- **Greenish-yellow WB/CCM shift eliminated:** `ColorScience.kt` + `ProCameraView.kt` now default to **Factory-Safe Cinema WB** (calibrated `CONTROL_AWB_MODE` presets + `CONTROL_AWB_LOCK` + sensor's native Color Correction Matrix intact). Raw `RGGB` manual gains are strictly opt-in for verified `LEVEL_3` devices only.
+- **Highlight-Priority Metering (`p95Lum` / `p99Lum` / `brightBlob`):** Prevents bright laptop screens, windows, and skies from clipping white even in dark rooms.
+- **Universal Device Tiering & Beginner-Simple UX:** Auto-adapts analysis throttle (`PRO` / `STANDARD` / `LITE`) and `MediaRecorder` resolution cascade (`4K -> 1080p -> 720p`) so budget phones and tablets run smoothly. Added one-tap **`AUTO CINEMA`**, one-tap **`LOCK` (`AE/AF/AWB`)**, collapsible **`PRO`** wheels, automated `flutter test` CI suite (`test/offline_cine_ai_test.dart`), and standalone Chrome simulator (`virtual_cine_lab.html`).

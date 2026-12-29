@@ -102,8 +102,11 @@ class LensOption {
 
 class CameraCapabilities {
   final String hardwareLevel;
+  final String deviceTier; // "PRO" | "STANDARD" | "LITE"
   final bool supportsManualSensor;
   final bool supportsManualPostProc;
+  final bool supportsAwbLock;
+  final bool supportsAeLock;
   final int minIso;
   final int maxIso;
   final int minExposureNs;
@@ -117,8 +120,11 @@ class CameraCapabilities {
 
   const CameraCapabilities({
     this.hardwareLevel = 'STANDARD',
+    this.deviceTier = 'STANDARD',
     this.supportsManualSensor = false,
     this.supportsManualPostProc = false,
+    this.supportsAwbLock = false,
+    this.supportsAeLock = false,
     this.minIso = 50,
     this.maxIso = 3200,
     this.minExposureNs = 100000,
@@ -143,8 +149,11 @@ class CameraCapabilities {
         [];
     return CameraCapabilities(
       hardwareLevel: (m['hardwareLevel'] ?? 'STANDARD').toString(),
+      deviceTier: (m['deviceTier'] ?? 'STANDARD').toString(),
       supportsManualSensor: m['supportsManualSensor'] == true,
       supportsManualPostProc: m['supportsManualPostProc'] == true,
+      supportsAwbLock: m['supportsAwbLock'] == true,
+      supportsAeLock: m['supportsAeLock'] == true,
       minIso: (m['minIso'] as num?)?.toInt() ?? 50,
       maxIso: (m['maxIso'] as num?)?.toInt() ?? 3200,
       minExposureNs: (m['minExposureNs'] as num?)?.toInt() ?? 100000,
@@ -207,6 +216,10 @@ class DetectedFace {
 
 class LiveTelemetry {
   final double avgLum;
+  final double p95Lum;
+  final double p99Lum;
+  final bool brightBlob;
+  final double suggestedEv;
   final double contrast;
   final double highlightClipPct;
   final double shadowClipPct;
@@ -232,6 +245,10 @@ class LiveTelemetry {
 
   const LiveTelemetry({
     this.avgLum = 120,
+    this.p95Lum = 185,
+    this.p99Lum = 210,
+    this.brightBlob = false,
+    this.suggestedEv = -0.3,
     this.contrast = 40,
     this.highlightClipPct = 0,
     this.shadowClipPct = 0,
@@ -275,6 +292,10 @@ class LiveTelemetry {
 
     return LiveTelemetry(
       avgLum: (m['avgLum'] as num?)?.toDouble() ?? 120,
+      p95Lum: (m['p95Lum'] as num?)?.toDouble() ?? 185,
+      p99Lum: (m['p99Lum'] as num?)?.toDouble() ?? 210,
+      brightBlob: m['brightBlob'] == true,
+      suggestedEv: (m['suggestedEv'] as num?)?.toDouble() ?? -0.3,
       contrast: (m['contrast'] as num?)?.toDouble() ?? 40,
       highlightClipPct: (m['highlightClipPct'] as num?)?.toDouble() ?? 0,
       shadowClipPct: (m['shadowClipPct'] as num?)?.toDouble() ?? 0,
@@ -377,17 +398,19 @@ class ProCameraSettings {
   final String shutterLabel; // e.g. "1/50s"
   final int shutterNs;
   final int iso;
-  final String wbMode; // "manual" | "auto"
+  final String wbMode; // "auto" | "preset" | "manual"
+  final bool rawSensorWb; // Opt-in ONLY on verified LEVEL_3 devices
   final int whiteBalanceKelvin;
   final double tint; // -50..+50
   final double exposureCompensationEv;
   final String afMode; // "auto" | "locked" | "manual"
   final double focusDistance; // 0.0 infinity .. 1.0 macro
   final bool aeLocked;
+  final bool awbLocked;
   final bool torchOn;
   final bool stabilizationOn;
   final double zoomRatio;
-  final String recordQuality; // "1080p" | "4k"
+  final String recordQuality; // "720p" | "1080p" | "4k"
   final CineLut lut;
   final String lensRecommendation;
   final String focusMode;
@@ -395,18 +418,20 @@ class ProCameraSettings {
   final bool antiFlicker50Hz;
 
   const ProCameraSettings({
-    this.manualMode = true,
+    this.manualMode = false,
     required this.fps,
     required this.shutterLabel,
     required this.shutterNs,
     required this.iso,
-    this.wbMode = 'manual',
+    this.wbMode = 'auto',
+    this.rawSensorWb = false,
     required this.whiteBalanceKelvin,
     this.tint = 0.0,
     required this.exposureCompensationEv,
     this.afMode = 'auto',
     this.focusDistance = 0.0,
     this.aeLocked = false,
+    this.awbLocked = false,
     this.torchOn = false,
     this.stabilizationOn = true,
     this.zoomRatio = 1.0,
@@ -425,12 +450,14 @@ class ProCameraSettings {
     int? shutterNs,
     int? iso,
     String? wbMode,
+    bool? rawSensorWb,
     int? whiteBalanceKelvin,
     double? tint,
     double? exposureCompensationEv,
     String? afMode,
     double? focusDistance,
     bool? aeLocked,
+    bool? awbLocked,
     bool? torchOn,
     bool? stabilizationOn,
     double? zoomRatio,
@@ -448,6 +475,7 @@ class ProCameraSettings {
       shutterNs: shutterNs ?? this.shutterNs,
       iso: iso ?? this.iso,
       wbMode: wbMode ?? this.wbMode,
+      rawSensorWb: rawSensorWb ?? this.rawSensorWb,
       whiteBalanceKelvin: whiteBalanceKelvin ?? this.whiteBalanceKelvin,
       tint: tint ?? this.tint,
       exposureCompensationEv:
@@ -455,6 +483,7 @@ class ProCameraSettings {
       afMode: afMode ?? this.afMode,
       focusDistance: focusDistance ?? this.focusDistance,
       aeLocked: aeLocked ?? this.aeLocked,
+      awbLocked: awbLocked ?? this.awbLocked,
       torchOn: torchOn ?? this.torchOn,
       stabilizationOn: stabilizationOn ?? this.stabilizationOn,
       zoomRatio: zoomRatio ?? this.zoomRatio,
@@ -473,12 +502,14 @@ class ProCameraSettings {
         'shutterNs': shutterNs,
         'iso': iso,
         'wbMode': wbMode,
+        'rawSensorWb': rawSensorWb,
         'whiteBalanceKelvin': whiteBalanceKelvin,
         'tint': tint,
         'exposureCompensationEv': exposureCompensationEv,
         'afMode': afMode,
         'focusDistance': focusDistance,
         'aeLocked': aeLocked,
+        'awbLocked': awbLocked,
         'antiFlicker50Hz': antiFlicker50Hz,
         'torchOn': torchOn,
         'stabilizationOn': stabilizationOn,
