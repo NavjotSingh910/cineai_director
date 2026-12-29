@@ -42,20 +42,19 @@ class OfflineCineAI {
     return roll.clamp(-45.0, 45.0);
   }
 
-  /// Smart Light-Change Detector (prevents blowout when a room light flips ON or
-  /// a curtain opens while AE/AWB is locked mid-recording!).
+  /// Smart Light-Change Detector (prevents blowout when a room light flips ON,
+  /// a curtain opens, or walking indoor <-> outdoor!).
   /// Returns recommended new safe EV, or null if lighting is still steady.
   double? detectLightChangeRebalance({
     required double lockedBaselineLum,
     required LiveTelemetry current,
   }) {
     final lumJump = (current.avgLum - lockedBaselineLum).abs();
-    final severeBlowout = current.highlightClipPct >= 22.0;
-    final severeDrop = lockedBaselineLum >= 95.0 && current.avgLum <= 42.0;
-    if (lumJump < 46.0 && !severeBlowout && !severeDrop) {
+    final severeBlowout = current.highlightClipPct >= 14.0;
+    final severeDrop = lockedBaselineLum >= 90.0 && current.avgLum <= 42.0;
+    if (lumJump < 32.0 && !severeBlowout && !severeDrop) {
       return null;
     }
-    // Recommend safe highlight-protected EV for the new lighting level
     if (current.avgLum > 168.0 || severeBlowout) {
       return -0.7;
     }

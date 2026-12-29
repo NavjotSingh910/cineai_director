@@ -23,6 +23,37 @@ enum ShootStyle {
   const ShootStyle(this.shortLabel, this.label, this.fps, this.subtitle);
 }
 
+enum AudioCaptureMode {
+  studio('studio', 'Studio Stereo', '48kHz 256kbps stereo (auto fallback)'),
+  voice('voice', 'Voice / Vlog', 'Clean denoised speech for talking head'),
+  raw('raw', 'Raw Mic', 'Unprocessed mic signal (where supported)'),
+  mute('mute', 'Muted', 'Video only — no audio track');
+
+  final String nativeKey;
+  final String label;
+  final String subtitle;
+  const AudioCaptureMode(this.nativeKey, this.label, this.subtitle);
+}
+
+/// Evaluation result for a single classical cinematography rule.
+class CinemaRuleResult {
+  final String id;
+  final String name;
+  final bool passed;
+  final String tip;
+  final String spokenTip;
+  final int priority; // Higher = more urgent to fix
+
+  const CinemaRuleResult({
+    required this.id,
+    required this.name,
+    required this.passed,
+    required this.tip,
+    required this.spokenTip,
+    this.priority = 1,
+  });
+}
+
 /// One-tap Shot Intent so the AI instantly optimizes exposure, FPS, LUT & coaching
 /// for what the user is actually filming.
 enum ShotIntent {
@@ -319,6 +350,12 @@ class LiveTelemetry {
   final int gridW;
   final int gridH;
   final List<DetectedFace> faces;
+  final bool headphonesConnected;
+  final bool bluetoothConnected;
+  final bool externalMicConnected;
+  final String activeMicLabel;
+  final double audioPeak; // 0..1 normalized live VU level
+  final double audioDb; // -60..0 dBFS
 
   const LiveTelemetry({
     this.avgLum = 120,
@@ -348,6 +385,12 @@ class LiveTelemetry {
     this.gridW = 24,
     this.gridH = 16,
     this.faces = const [],
+    this.headphonesConnected = false,
+    this.bluetoothConnected = false,
+    this.externalMicConnected = false,
+    this.activeMicLabel = 'INT MIC',
+    this.audioPeak = 0.0,
+    this.audioDb = -60.0,
   });
 
   factory LiveTelemetry.fromMap(Map<dynamic, dynamic> m) {
@@ -395,6 +438,12 @@ class LiveTelemetry {
       gridW: (m['gridW'] as num?)?.toInt() ?? 24,
       gridH: (m['gridH'] as num?)?.toInt() ?? 16,
       faces: rawFaces,
+      headphonesConnected: m['headphonesConnected'] == true,
+      bluetoothConnected: m['bluetoothConnected'] == true,
+      externalMicConnected: m['externalMicConnected'] == true,
+      activeMicLabel: (m['activeMicLabel'] ?? 'INT MIC').toString(),
+      audioPeak: (m['audioPeak'] as num?)?.toDouble() ?? 0.0,
+      audioDb: (m['audioDb'] as num?)?.toDouble() ?? -60.0,
     );
   }
 

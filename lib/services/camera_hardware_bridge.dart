@@ -123,17 +123,41 @@ class CameraHardwareBridge {
   Future<Map<String, dynamic>> startRecording({
     String quality = '1080p',
     int fps = 24,
+    String audioMode = 'studio',
   }) async {
     try {
       final res = await _channel.invokeMapMethod<String, dynamic>(
         'startRecording',
-        {'quality': quality, 'fps': fps},
+        {'quality': quality, 'fps': fps, 'audioMode': audioMode},
       );
       if (res != null) return res;
     } catch (e) {
       return {'ok': false, 'error': '$e'};
     }
     return {'ok': false, 'error': 'Unknown recorder error'};
+  }
+
+  Future<Map<String, dynamic>> getAudioStatus() async {
+    try {
+      final res =
+          await _channel.invokeMapMethod<String, dynamic>('getAudioStatus');
+      if (res != null) return res;
+    } catch (_) {}
+    return const {
+      'headphonesConnected': false,
+      'bluetoothConnected': false,
+      'externalMicConnected': false,
+      'activeMicLabel': 'INT MIC',
+    };
+  }
+
+  Future<bool> openTtsSettings() async {
+    try {
+      final ok = await _channel.invokeMethod<bool>('openTtsSettings');
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<Map<String, dynamic>> stopRecording() async {

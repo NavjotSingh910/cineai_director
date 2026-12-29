@@ -121,3 +121,12 @@ Fixed 3 real-world bugs reported directly by user testing on Samsung Galaxy Tab 
    - Replaced `atan2(x, y)` with universal 3-axis `computeHorizonRollDeg(ax, ay, az)` + smooth low-pass filter (works in Portrait, Inverted, Landscape Left, Landscape Right) plus automatic **Flat-Lay crosshair** for overhead desk shots!
 4. **Pro Cinema Polish (Blackmagic Camera parity):**
    - Full-screen red **REC Tally Border**, **Double-Tap Reset** (`resetToAuto`), and 11 automated CI unit tests.
+
+---
+
+## 9. v4.0 Master Cinematography AI, Neural Voice & Pro Audio Upgrade
+- **Smart Voice Director (`voice_director_service.dart`):** Auto-discovers installed Google/neural TTS voices, eliminates silent Punjabi failure with automatic `pa-IN -> pa -> hi-IN -> en-IN` fallback, adds **Test Voice** + **Install Punjabi/Hindi** (Android TTS Settings) buttons.
+- **Headphone Live Earpiece Director:** Native `AudioManager` wired/Bluetooth/USB headset detection (`HP` / `BT` badge). Silently whispers calm cinematography cues **into connected headphones even while recording** (strictly silent over speaker during `REC` so mic audio stays spotless!).
+- **10-Rule Cinematography AI (`cinema_rules_engine.dart`):** Live checklist & coaching for 180°/50Hz Shutter, Highlight Protection, Horizon Level, Rembrandt Key Light, Clean Background, Clean Audio Peak, Headroom, Eye-Line, Lead/Looking Room (ML Kit `yawY`), and `0.5x` Portrait Lens Distortion.
+- **Continuous Auto-Adapt Lighting (`ADAPT` rail toggle):** Smoothly re-balances EV/WB on both sudden jumps and gradual light drift (`±32 lum` or `>=14%` clip).
+- **Pro Studio Audio (`ProCameraView.kt`):** Selectable `Studio Stereo` (`48kHz 256kbps` with automatic `192kbps/128kbps` mono fallback), `Voice / Vlog` (`VOICE_RECOGNITION`), `Raw Mic` (`UNPROCESSED`), `Muted`, plus live perceptual **dB Audio VU Meter** & mic label (`BT MIC` / `EXT MIC` / `INT MIC`).

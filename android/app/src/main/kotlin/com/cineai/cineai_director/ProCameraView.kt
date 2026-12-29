@@ -19,6 +19,8 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.ImageReader
 import android.media.MediaRecorder
 import android.os.Build
@@ -178,6 +180,7 @@ class ProCameraView(
 
     private val textureView = TextureView(context)
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val analyzer = FrameAnalyzer()
 
@@ -208,6 +211,8 @@ class ProCameraView(
     private var recordStartMs: Long = 0L
     private var recordFps: Int = 24
     private var recordQuality: String = "1080p"
+    private var audioMode: String = "studio" // "studio" | "voice" | "raw" | "mute"
+    @Volatile private var smoothedAudioPeak: Double = 0.0
 
     // Universal Cinema State (Factory-Safe Defaults!)
     private var manualExposureMode = false
@@ -427,7 +432,15 @@ class ProCameraView(
                             val rotDeg = computeImageRotation()
                             val telemetry = analyzer.analyze(img, rotDeg, isFrontCamera)
                             if (telemetry != null) {
-                                mainHandler.post { telemetryCallback(telemetry) }
+                                val enriched = telemetry.toMutableMap()
+                                val audio = getAudioStatus()
+                                enriched["headphonesConnected"] = audio["headphonesConnected"] == true
+                                enriched["bluetoothConnected"] = audio["bluetoothConnected"] == true
+                                enriched["externalMicConnected"] = audio["externalMicConnected"] == true
+                                enriched["activeMicLabel"] = audio["activeMicLabel"] ?: "MIC"
+                                enriched["audioPeak"] = sampleAudioPeak()
+                                enriched["audioDb"] = sampleAudioDb()
+                                mainHandler.post { telemetryCallback(enriched) }
                             }
                         }
                     } catch (e: Exception) {
@@ -930,16 +943,99 @@ class ProCameraView(
     }
 
     /**
-     * Universal safe MediaRecorder setup with automatic resolution cascade:
-     *   4K (45 Mbps) -> 1080p (22 Mbps) -> 720p (12 Mbps)
-     * so even older/budget Android phones record reliably without crashes.
+     * Detects connected wired headphones, USB-C headsets/mics, and Bluetooth earbuds
+     * so Earpiece Voice Director can whisper coaching silently while recording!
      */
-    fun startRecording(quality: String = "1080p", fps: Int = 24): Map<String, Any> {
+    fun getAudioStatus(): Map<String, Any> {
+        var wiredHp = false
+        var btAudio = false
+        var extMic = false
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                for (d in outputs) {
+                    when (d.type) {
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_DEVICE -> wiredHp = true
+                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET -> btAudio = true
+                    }
+                }
+                val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                for (d in inputs) {
+                    when (d.type) {
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_DEVICE,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET -> extMic = true
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                wiredHp = audioManager.isWiredHeadsetOn
+                @Suppress("DEPRECATION")
+                btAudio = audioManager.isBluetoothA2dpOn || audioManager.isBluetoothScoOn
+            }
+        } catch (_: Exception) {}
+
+        val micLabel = when {
+            btAudio && extMic -> "BT MIC"
+            wiredHp && extMic -> "EXT MIC"
+            btAudio -> "BT HP"
+            wiredHp -> "WIRED HP"
+            else -> "INT MIC"
+        }
+        return mapOf(
+            "headphonesConnected" to (wiredHp || btAudio),
+            "bluetoothConnected" to btAudio,
+            "wiredConnected" to wiredHp,
+            "externalMicConnected" to extMic,
+            "activeMicLabel" to micLabel
+        )
+    }
+
+    private fun sampleAudioPeak(): Double {
+        if (!isRecording || audioMode == "mute") {
+            smoothedAudioPeak *= 0.65
+            return smoothedAudioPeak
+        }
+        return try {
+            val amp = mediaRecorder?.maxAmplitude ?: 0
+            // Logarithmic perceptual meter scaling for clean VU movement
+            val raw = if (amp <= 0) 0.0 else (amp.toDouble() / 32767.0).coerceIn(0.0, 1.0)
+            val curved = Math.pow(raw, 0.55).coerceIn(0.0, 1.0)
+            smoothedAudioPeak = if (curved > smoothedAudioPeak) curved else smoothedAudioPeak * 0.78 + curved * 0.22
+            smoothedAudioPeak
+        } catch (_: Exception) {
+            0.0
+        }
+    }
+
+    private fun sampleAudioDb(): Double {
+        val p = smoothedAudioPeak.coerceAtLeast(0.001)
+        return (20.0 * Math.log10(p)).coerceIn(-60.0, 0.0)
+    }
+
+    /**
+     * Universal safe MediaRecorder setup with studio audio + resolution cascade:
+     *   Video: 4K (45 Mbps) -> 1080p (22 Mbps) -> 720p (12 Mbps)
+     *   Audio: 48kHz Stereo 256kbps -> 48kHz Mono 192kbps -> 44.1kHz Mono 128kbps
+     */
+    fun startRecording(
+        quality: String = "1080p",
+        fps: Int = 24,
+        requestedAudioMode: String = "studio"
+    ): Map<String, Any> {
         if (isRecording) return mapOf("ok" to false, "error" to "Already recording")
         if (cameraDevice == null) return mapOf("ok" to false, "error" to "Camera not ready")
         recordQuality = quality
         recordFps = fps.coerceIn(24, 60)
         targetFps = recordFps
+        audioMode = requestedAudioMode
 
         val chars = activeCharacteristics
         val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -960,6 +1056,28 @@ class ProCameraView(
             )
         }
 
+        // Audio source preference with universal fallback
+        val audioSource = when (audioMode) {
+            "voice" -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+            "raw" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                MediaRecorder.AudioSource.UNPROCESSED
+            } else {
+                MediaRecorder.AudioSource.CAMCORDER
+            }
+            else -> MediaRecorder.AudioSource.CAMCORDER
+        }
+        val useAudio = hasAudioPermission() && audioMode != "mute"
+        // Stereo 256kbps -> Mono 192kbps -> Mono 128kbps safe fallback ladder
+        val audioProfiles = if (useAudio) {
+            listOf(
+                Triple(audioSource, 2, 256_000),
+                Triple(MediaRecorder.AudioSource.CAMCORDER, 1, 192_000),
+                Triple(MediaRecorder.AudioSource.MIC, 1, 128_000)
+            )
+        } else {
+            listOf(Triple(-1, 0, 0))
+        }
+
         val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
         if (!dir.exists()) dir.mkdirs()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -968,47 +1086,52 @@ class ProCameraView(
 
         var lastErr = "Recorder error"
         for ((size, bitrate) in candidates.distinctBy { "${it.first.width}x${it.first.height}" }) {
-            try {
-                videoSize = size
-                val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    MediaRecorder(context)
-                } else {
-                    @Suppress("DEPRECATION")
-                    MediaRecorder()
-                }
-                val includeAudio = hasAudioPermission()
-                if (includeAudio) {
-                    recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
-                }
-                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                recorder.setOutputFile(file.absolutePath)
-                recorder.setVideoEncodingBitRate(bitrate)
-                recorder.setVideoFrameRate(recordFps)
-                recorder.setVideoSize(size.width, size.height)
-                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                if (includeAudio) {
-                    recorder.setAudioEncodingBitRate(192_000)
-                    recorder.setAudioSamplingRate(48_000)
-                    recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                }
-                recorder.setOrientationHint(computeOrientationHint())
-                recorder.prepare()
+            for ((src, channels, aBitrate) in audioProfiles) {
+                try {
+                    videoSize = size
+                    val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        MediaRecorder(context)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        MediaRecorder()
+                    }
+                    if (src >= 0 && channels > 0) {
+                        recorder.setAudioSource(src)
+                    }
+                    recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                    recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    recorder.setOutputFile(file.absolutePath)
+                    recorder.setVideoEncodingBitRate(bitrate)
+                    recorder.setVideoFrameRate(recordFps)
+                    recorder.setVideoSize(size.width, size.height)
+                    recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                    if (src >= 0 && channels > 0) {
+                        recorder.setAudioChannels(channels)
+                        recorder.setAudioEncodingBitRate(aBitrate)
+                        recorder.setAudioSamplingRate(48_000)
+                        recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    }
+                    recorder.setOrientationHint(computeOrientationHint())
+                    recorder.prepare()
 
-                mediaRecorder = recorder
-                createPreviewSession(recorder.surface)
-                return mapOf(
-                    "ok" to true,
-                    "path" to file.absolutePath,
-                    "width" to size.width,
-                    "height" to size.height,
-                    "fps" to recordFps
-                )
-            } catch (e: Exception) {
-                lastErr = e.message ?: "Recorder prepare failed"
-                Log.w(TAG, "Recorder fallback from ${size.width}x${size.height}: $lastErr")
-                try { mediaRecorder?.release() } catch (_: Exception) {}
-                mediaRecorder = null
+                    mediaRecorder = recorder
+                    smoothedAudioPeak = 0.0
+                    createPreviewSession(recorder.surface)
+                    return mapOf(
+                        "ok" to true,
+                        "path" to file.absolutePath,
+                        "width" to size.width,
+                        "height" to size.height,
+                        "fps" to recordFps,
+                        "audioChannels" to channels,
+                        "audioBitrate" to aBitrate
+                    )
+                } catch (e: Exception) {
+                    lastErr = e.message ?: "Recorder prepare failed"
+                    Log.w(TAG, "Recorder fallback (${size.width}x${size.height}, ch=$channels): $lastErr")
+                    try { mediaRecorder?.release() } catch (_: Exception) {}
+                    mediaRecorder = null
+                }
             }
         }
         return mapOf("ok" to false, "error" to lastErr)

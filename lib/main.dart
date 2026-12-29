@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'engine/cinema_rules_engine.dart';
 import 'engine/hybrid_ai_service.dart';
 import 'engine/offline_cine_ai.dart';
 import 'models/cine_models.dart';
@@ -66,6 +67,7 @@ class CinemaHomeScreen extends StatefulWidget {
 class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     with WidgetsBindingObserver {
   final OfflineCineAI _offlineAI = OfflineCineAI();
+  final CinemaRulesEngine _rulesEngine = CinemaRulesEngine();
   final HybridAIService _hybridAI = HybridAIService();
   final CameraHardwareBridge _hw = CameraHardwareBridge();
   final VoiceDirectorService _voice = VoiceDirectorService();
@@ -112,7 +114,11 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   String _geminiApiKey = '';
   bool _india50Hz = true;
   bool _voiceEnabled = false;
+  bool _autoAdaptLight = true;
+  bool _earpieceAutoMonitor = true;
+  AudioCaptureMode _audioMode = AudioCaptureMode.studio;
   DirectorLanguage _language = DirectorLanguage.english;
+  List<CinemaRuleResult> _lastRules = const [];
 
   // Viewfinder Overlays
   bool _showGrid = true;
@@ -200,8 +206,13 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
       _geminiApiKey = prefs.getString('gemini_api_key') ?? '';
       _india50Hz = prefs.getBool('india_50hz') ?? true;
       _voiceEnabled = prefs.getBool('voice_enabled') ?? false;
+      _autoAdaptLight = prefs.getBool('auto_adapt') ?? true;
+      _earpieceAutoMonitor = prefs.getBool('earpiece_monitor') ?? true;
       _language = DirectorLanguage.values[langIdx];
       _zebraThreshold = prefs.getInt('zebra_thresh') ?? 232;
+      final aIdx = (prefs.getInt('audio_mode') ?? 0)
+          .clamp(0, AudioCaptureMode.values.length - 1);
+      _audioMode = AudioCaptureMode.values[aIdx];
     });
   }
 
@@ -211,6 +222,9 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     await prefs.setString('gemini_api_key', _geminiApiKey);
     await prefs.setBool('india_50hz', _india50Hz);
     await prefs.setBool('voice_enabled', _voiceEnabled);
+    await prefs.setBool('auto_adapt', _autoAdaptLight);
+    await prefs.setBool('earpiece_monitor', _earpieceAutoMonitor);
+    await prefs.setInt('audio_mode', _audioMode.index);
     await prefs.setInt('voice_lang', _language.index);
     await prefs.setInt('zebra_thresh', _zebraThreshold);
   }
@@ -228,8 +242,21 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     _telemetrySub?.cancel();
     _telemetrySub = _hw.telemetryStream.listen((t) {
       if (!mounted) return;
-      setState(() => _telemetry = t);
+      final rules = _rulesEngine.evaluateAll(
+        telemetry: t,
+        settings: _settings,
+        tiltDegrees: _tiltDegrees,
+        isFlatLay: _isFlatLay,
+        activeLens: _activeLens,
+        language: _language,
+        useHindiFallbackForPunjabi: _voice.usingFallbackForPunjabi,
+      );
+      setState(() {
+        _telemetry = t;
+        _lastRules = rules;
+      });
       _checkSmartLightChange(t);
+      _maybeSpeakEarpieceRule(t, rules);
     });
 
     final caps = await _hw.getHardwareCapabilities();
@@ -324,11 +351,12 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   /// Automatically rescues exposure/WB if someone turns a room light ON/OFF or sun breaks out
   /// while AE/AWB is locked (fixes total white blowout seen in Tab S9 FE+ light-switch test!).
   Future<void> _checkSmartLightChange(LiveTelemetry t) async {
-    if (_isScouting || (!_settings.aeLocked && !_settings.manualMode)) return;
-    final baseline = _lockedBaselineLum;
-    if (baseline == null) return;
+    if (_isScouting || !_autoAdaptLight) return;
+    // Allow continuous smooth adaptation when lighting shifts significantly
+    final baseline = _lockedBaselineLum ?? t.avgLum;
+    _lockedBaselineLum ??= t.avgLum;
     final now = DateTime.now();
-    if (now.difference(_lastRebalanceAt).inMilliseconds < 1800) return;
+    if (now.difference(_lastRebalanceAt).inMilliseconds < 1500) return;
 
     final newEv = _offlineAI.detectLightChangeRebalance(
       lockedBaselineLum: baseline,
@@ -336,7 +364,7 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     );
     if (newEv != null) {
       _lightJumpTicks++;
-      if (_lightJumpTicks >= 3) {
+      if (_lightJumpTicks >= 2) {
         _lightJumpTicks = 0;
         _lastRebalanceAt = now;
         _lockedBaselineLum = t.avgLum;
@@ -351,11 +379,33 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
             rawSensorWb: false,
             exposureCompensationEv: newEv,
           );
-          _hwStatus = '⚡ Light changed — $msg';
+          _hwStatus = '⚡ Auto-Adapted • $msg';
         });
       }
     } else {
       _lightJumpTicks = 0;
+    }
+  }
+
+  /// Headphone Earpiece Live Director:
+  /// Silently whispers the #1 cinematography rule fix into connected headphones/BT earbuds.
+  /// SMART MIC GUARD: While recording, ONLY speaks when headphones/BT are connected so
+  /// speaker sound NEVER leaks into the video's microphone track!
+  void _maybeSpeakEarpieceRule(
+    LiveTelemetry t,
+    List<CinemaRuleResult> rules,
+  ) {
+    if (_isScouting || _isAnalyzing) return;
+    final hpConnected = t.headphonesConnected;
+    final shouldSpeakWhileRecording = hpConnected && _earpieceAutoMonitor;
+    final shouldSpeakIdle =
+        (hpConnected && _earpieceAutoMonitor) || _voiceEnabled;
+    if (_isRecording && !shouldSpeakWhileRecording) return;
+    if (!_isRecording && !shouldSpeakIdle) return;
+
+    final topIssue = _rulesEngine.pickTopPriorityIssue(rules);
+    if (topIssue != null) {
+      _voice.speakEarpieceCue(topIssue.spokenTip, cueKey: topIssue.id);
     }
   }
 
@@ -568,6 +618,7 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     showDirectorPlanSheet(
       context: context,
       plan: finalPlan,
+      liveRules: _lastRules,
       onSpeakPlan: () => _voice.speak(finalPlan.voiceSummary, force: true),
     );
   }
@@ -649,6 +700,7 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     final res = await _hw.startRecording(
       quality: _settings.recordQuality,
       fps: _settings.fps,
+      audioMode: _audioMode.nativeKey,
     );
     if (res['ok'] == true) {
       setState(() {
@@ -834,9 +886,42 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                     ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('Spoken Voice Director (Offline TTS)'),
+                      title: const Text('Continuous Auto-Adapt Lighting'),
                       subtitle: const Text(
-                        'Speaks shot setup & direction hands-free',
+                        'Automatically re-balances EV & WB whenever room lights turn on/off',
+                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                      ),
+                      value: _autoAdaptLight,
+                      activeColor: const Color(0xFF10B981),
+                      onChanged: (v) {
+                        setModal(() => _autoAdaptLight = v);
+                        setState(() => _autoAdaptLight = v);
+                        _savePrefs();
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Headphone Live Director'),
+                      subtitle: Text(
+                        _telemetry.headphonesConnected
+                            ? 'Connected (${_telemetry.activeMicLabel}) — whispers tips silently while recording'
+                            : 'Auto-activates whenever wired or Bluetooth headphones connect',
+                        style: const TextStyle(
+                            fontSize: 12, color: Colors.white60),
+                      ),
+                      value: _earpieceAutoMonitor,
+                      activeColor: const Color(0xFF38BDF8),
+                      onChanged: (v) {
+                        setModal(() => _earpieceAutoMonitor = v);
+                        setState(() => _earpieceAutoMonitor = v);
+                        _savePrefs();
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Spoken Voice Director (Speaker/Idle)'),
+                      subtitle: const Text(
+                        'Always stays silent during REC unless headphones are connected',
                         style: TextStyle(fontSize: 12, color: Colors.white60),
                       ),
                       value: _voiceEnabled,
@@ -862,11 +947,72 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                                         style: const TextStyle(fontSize: 13)),
                                   ))
                               .toList(),
-                          onChanged: (val) {
+                          onChanged: (val) async {
                             if (val == null) return;
+                            await _voice.setLanguage(val);
                             setModal(() => _language = val);
                             setState(() => _language = val);
-                            _voice.setLanguage(val);
+                            _savePrefs();
+                          },
+                        ),
+                      ],
+                    ),
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF171C26),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Active Voice: ${_voice.activeVoiceSummary}',
+                            style: const TextStyle(
+                                fontSize: 11, color: Colors.white70),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              OutlinedButton.icon(
+                                onPressed: () => _voice.speakTestSample(),
+                                icon: const Icon(Icons.volume_up, size: 15),
+                                label: const Text('Test Voice',
+                                    style: TextStyle(fontSize: 11.5)),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () => _hw.openTtsSettings(),
+                                icon: const Icon(Icons.download, size: 15),
+                                label: const Text('Install Punjabi/Hindi',
+                                    style: TextStyle(fontSize: 11.5)),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('Audio Recording Mode',
+                            style: TextStyle(fontSize: 14)),
+                        DropdownButton<AudioCaptureMode>(
+                          value: _audioMode,
+                          dropdownColor: const Color(0xFF171C26),
+                          items: AudioCaptureMode.values
+                              .map((m) => DropdownMenuItem(
+                                    value: m,
+                                    child: Text(m.label,
+                                        style: const TextStyle(fontSize: 12.5)),
+                                  ))
+                              .toList(),
+                          onChanged: (val) {
+                            if (val == null) return;
+                            setModal(() => _audioMode = val);
+                            setState(() => _audioMode = val);
                             _savePrefs();
                           },
                         ),
@@ -1450,6 +1596,31 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                             ),
                           ),
                           const Spacer(),
+                          if (_telemetry.headphonesConnected)
+                            Container(
+                              margin: const EdgeInsets.only(right: 4),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0284C7).withOpacity(0.85),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.headphones,
+                                      size: 11, color: Colors.white),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    _telemetry.bluetoothConnected ? 'BT' : 'HP',
+                                    style: const TextStyle(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           GestureDetector(
                             onTap: _cycleCountdown,
                             child: Container(
@@ -1558,6 +1729,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                               ),
                               const SizedBox(height: 3),
                               _buildLiveEvBar(),
+                              const SizedBox(height: 3),
+                              _buildLiveAudioMeter(),
                             ],
                           ),
                         ],
@@ -1573,6 +1746,11 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                             top: 14,
                             child: Column(
                               children: [
+                                _railToggle('ADAPT', _autoAdaptLight, () {
+                                  setState(
+                                      () => _autoAdaptLight = !_autoAdaptLight);
+                                  _savePrefs();
+                                }),
                                 _railToggle('LOCK', _settings.aeLocked,
                                     _toggleExposureLock),
                                 _railToggle('ZEB', _showZebras, () {
@@ -2024,6 +2202,7 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                                     : () => showDirectorPlanSheet(
                                           context: context,
                                           plan: _activePlan!,
+                                          liveRules: _lastRules,
                                           onSpeakPlan: () => _voice.speak(
                                               _activePlan!.voiceSummary,
                                               force: true),
@@ -2047,6 +2226,69 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
             ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildLiveAudioMeter() {
+    final peak = _telemetry.audioPeak.clamp(0.0, 1.0);
+    final isClipping = peak >= 0.92;
+    final barColor = isClipping
+        ? const Color(0xFFEF4444)
+        : (peak >= 0.72
+            ? const Color(0xFFFFB020)
+            : const Color(0xFF22C55E));
+    final micTag = _audioMode == AudioCaptureMode.mute
+        ? 'MUTED'
+        : _telemetry.activeMicLabel;
+
+    return Container(
+      width: 112,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.68),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: isClipping ? const Color(0xFFEF4444) : Colors.white12,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(
+              value: _isRecording ? peak : 0.0,
+              minHeight: 4,
+              backgroundColor: Colors.white12,
+              valueColor: AlwaysStoppedAnimation<Color>(barColor),
+            ),
+          ),
+          const SizedBox(height: 2),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                micTag,
+                style: const TextStyle(
+                  fontSize: 7.5,
+                  color: Colors.white60,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              Text(
+                _isRecording
+                    ? '${_telemetry.audioDb.round()} dB'
+                    : _audioMode.label.split(' ').first.toUpperCase(),
+                style: TextStyle(
+                  fontSize: 7.5,
+                  color: isClipping ? const Color(0xFFEF4444) : Colors.white70,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

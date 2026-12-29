@@ -8,6 +8,7 @@ void showDirectorPlanSheet({
   required BuildContext context,
   required ScenePlan plan,
   required VoidCallback onSpeakPlan,
+  List<CinemaRuleResult> liveRules = const [],
 }) {
   showModalBottomSheet(
     context: context,
@@ -215,6 +216,56 @@ void showDirectorPlanSheet({
               ),
 
               const SizedBox(height: 16),
+              if (liveRules.isNotEmpty) ...[
+                const Text(
+                  'LIVE CINEMATOGRAPHY RULES CHECKLIST',
+                  style: TextStyle(
+                    fontSize: 11,
+                    letterSpacing: 1.1,
+                    color: Color(0xFF4ADE80),
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF151922),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.white10),
+                  ),
+                  child: Column(
+                    children: liveRules
+                        .map((r) => Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    r.passed
+                                        ? Icons.check_circle
+                                        : Icons.warning_amber_rounded,
+                                    size: 16,
+                                    color: r.passed
+                                        ? const Color(0xFF4ADE80)
+                                        : const Color(0xFFFFB020),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      '${r.name}: ${r.tip}',
+                                      style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: Colors.white70),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ))
+                        .toList(),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
