@@ -108,3 +108,16 @@ Real test clip (`sample test/video_2026-12-29_22-21-42.mp4`) confirmed exact `24
 - **Instant Post-Recording Take Scorer ("Dailies" `TakeReportBanner`):** Scores stability, sharpness, highlight clip %, tilt error, and gives a 1-tap `APPLY FIX` button.
 - **Practical Creator Tools:** Solo **Countdown Timer (`0s / 3s / 5s`)**, live **Stability Indicator (`STEADY / MOVING / SHAKE!`)**, and live **EV Meter Bar**.
 - **Multilingual Hybrid AI:** Passes `ShotIntent` + `DirectorLanguage` (EN / HI / PA) straight to Gemini 2.5 Flash when Hybrid toggle is ON.
+
+---
+
+## 8. v3.5 Critical Real-Device Fixes (Tab S9 FE+ Light-Switch, Green Chroma & Landscape Level)
+Fixed 3 real-world bugs reported directly by user testing on Samsung Galaxy Tab S9 FE+:
+1. **Post-recording neon-green chroma corruption (`video save krn to baad normal aap ch green dikhna lagg gaya.mp4`):**
+   - `ProCameraView.kt` now explicitly closes the old `CameraCaptureSession` before creating a new preview/record session, drains `MediaRecorder` cleanly with a 140ms cooldown, and resets stale frozen `aeLocked`/`awbLocked`/`rawSensorWb` locks back to clean `CONTROL_AWB_MODE_AUTO` on stop.
+2. **Blown-out white when turning a room light ON during locked recording (`chldi 360 on video ch light on krn te haal.mp4`):**
+   - Added **Smart Light-Change Auto-Rebalance** (`detectLightChangeRebalance` + native `rebalanceExposure`): detects sudden ±46 lum or >=22% clipping jumps mid-take and smoothly releases lock + re-meters in <1s without restarting the recording session!
+3. **Landscape horizon level stuck at ±45°:**
+   - Replaced `atan2(x, y)` with universal 3-axis `computeHorizonRollDeg(ax, ay, az)` + smooth low-pass filter (works in Portrait, Inverted, Landscape Left, Landscape Right) plus automatic **Flat-Lay crosshair** for overhead desk shots!
+4. **Pro Cinema Polish (Blackmagic Camera parity):**
+   - Full-screen red **REC Tally Border**, **Double-Tap Reset** (`resetToAuto`), and 11 automated CI unit tests.

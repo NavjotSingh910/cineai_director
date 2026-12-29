@@ -245,5 +245,45 @@ void main() {
       expect(tuned.exposureCompensationEv, equals(0.0));
       expect(tuned.iso, inInclusiveRange(100, 1600));
     });
+
+    test('Universal Horizon Level reads 0° in ALL 4 orientations and detects flat-lay', () {
+      // Portrait upright level
+      expect(ai.computeHorizonRollDeg(ax: 0, ay: 9.8, az: 0)!.abs(), lessThan(0.5));
+      // Upside-down portrait level
+      expect(ai.computeHorizonRollDeg(ax: 0, ay: -9.8, az: 0)!.abs(), lessThan(0.5));
+      // Landscape Left level (previously stuck at +45°!)
+      expect(ai.computeHorizonRollDeg(ax: 9.8, ay: 0, az: 0)!.abs(), lessThan(0.5));
+      // Landscape Right level (previously stuck at -45°!)
+      expect(ai.computeHorizonRollDeg(ax: -9.8, ay: 0, az: 0)!.abs(), lessThan(0.5));
+      // Landscape slight tilt (~10°)
+      final tilted = ai.computeHorizonRollDeg(ax: 9.6, ay: 1.7, az: 0)!;
+      expect(tilted, inInclusiveRange(8.0, 12.0));
+      // Flat-lay overhead desk shot
+      expect(ai.computeHorizonRollDeg(ax: 0.2, ay: 0.1, az: 9.8), isNull);
+    });
+
+    test('Smart Light-Change Detector rescues video when room light flips ON mid-recording', () {
+      // Steady dark room — must NOT unlock
+      expect(
+        ai.detectLightChangeRebalance(
+          lockedBaselineLum: 55,
+          current: const LiveTelemetry(avgLum: 62, highlightClipPct: 1.0),
+        ),
+        isNull,
+      );
+      // Room tubelight suddenly flips ON (huge jump + blowout!) — must rescue to -0.7 EV
+      final rescueEv = ai.detectLightChangeRebalance(
+        lockedBaselineLum: 52,
+        current: const LiveTelemetry(avgLum: 215, highlightClipPct: 38.0),
+      );
+      expect(rescueEv, equals(-0.7));
+
+      // Room light flips OFF suddenly (bright -> pitch dark) — must rescue to 0.0 EV
+      final darkRescueEv = ai.detectLightChangeRebalance(
+        lockedBaselineLum: 120,
+        current: const LiveTelemetry(avgLum: 35, highlightClipPct: 0.0),
+      );
+      expect(darkRescueEv, equals(0.0));
+    });
   });
 }

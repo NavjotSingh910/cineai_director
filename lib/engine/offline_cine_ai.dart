@@ -13,6 +13,61 @@ import '../models/cine_models.dart';
 ///  - Instant post-recording Take Quality Scorer ("Dailies")
 ///  - Practical short coaching in English, Hindi, and Punjabi
 class OfflineCineAI {
+  /// Universal 3-axis Horizon Roll angle calculator.
+  /// Works cleanly in ALL 4 orientations (Portrait, Upside-Down, Landscape Left, Landscape Right)
+  /// without ever getting stuck at ±45° like atan2(x, y)!
+  /// Returns null when the device is held flat (flat-lay desk/overhead mode).
+  double? computeHorizonRollDeg({
+    required double ax,
+    required double ay,
+    required double az,
+  }) {
+    final absX = ax.abs();
+    final absY = ay.abs();
+    final absZ = az.abs();
+    // Device held nearly flat (e.g. overhead food/desk flat-lay shot)
+    if (absZ > 8.2 && absX < 4.5 && absY < 4.5) {
+      return null;
+    }
+    double roll;
+    if (absY >= absX) {
+      // Portrait / Inverted portrait: gravity lives on Y axis
+      roll = math.atan2(ax, absY) * (180.0 / math.pi);
+      if (ay < 0) roll = -roll;
+    } else {
+      // Landscape Left / Right: gravity lives on X axis
+      roll = math.atan2(ay, absX) * (180.0 / math.pi);
+      if (ax < 0) roll = -roll;
+    }
+    return roll.clamp(-45.0, 45.0);
+  }
+
+  /// Smart Light-Change Detector (prevents blowout when a room light flips ON or
+  /// a curtain opens while AE/AWB is locked mid-recording!).
+  /// Returns recommended new safe EV, or null if lighting is still steady.
+  double? detectLightChangeRebalance({
+    required double lockedBaselineLum,
+    required LiveTelemetry current,
+  }) {
+    final lumJump = (current.avgLum - lockedBaselineLum).abs();
+    final severeBlowout = current.highlightClipPct >= 22.0;
+    final severeDrop = lockedBaselineLum >= 95.0 && current.avgLum <= 42.0;
+    if (lumJump < 46.0 && !severeBlowout && !severeDrop) {
+      return null;
+    }
+    // Recommend safe highlight-protected EV for the new lighting level
+    if (current.avgLum > 168.0 || severeBlowout) {
+      return -0.7;
+    }
+    if (current.brightBlob || current.highlightClipPct >= 4.0) {
+      return -0.5;
+    }
+    if (current.avgLum < 55.0) {
+      return 0.0;
+    }
+    return -0.3;
+  }
+
   /// Classifies the current live frame into one of 9 real-world cinema scenes.
   CinemaSceneType classifyScene({
     required LiveTelemetry telemetry,

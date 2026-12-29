@@ -490,6 +490,13 @@ class ProCameraView(
     private fun createPreviewSession(recorderSurface: Surface? = null) {
         val device = cameraDevice ?: return
         val texture = textureView.surfaceTexture ?: return
+        // Explicitly close previous session before creating a new one so Samsung/Exynos
+        // ISP & MediaRecorder chroma buffers never leak or turn green across sessions.
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {}
+        captureSession = null
+
         texture.setDefaultBufferSize(previewSize.width, previewSize.height)
         val previewSurface = Surface(texture)
 
@@ -535,6 +542,58 @@ class ProCameraView(
         } catch (e: Exception) {
             Log.e(TAG, "createPreviewSession failed: ${e.message}")
         }
+    }
+
+    /**
+     * Smooth live Light-Change Auto-Rebalance (no session restart!).
+     * Triggered automatically when a room light flips ON/OFF or sun breaks out mid-recording.
+     */
+    fun rebalanceExposure(targetEv: Double, relockAfter: Boolean = false): String {
+        manualExposureMode = false
+        aeLocked = relockAfter
+        awbLocked = relockAfter
+        wbMode = "auto"
+        rawSensorWb = false
+        targetEvBias = targetEv.coerceIn(-2.0, 2.0)
+
+        val builder = previewBuilder
+        val session = captureSession
+        if (builder != null && session != null && cameraDevice != null) {
+            try {
+                applyManualParamsToBuilder(builder)
+                session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            } catch (e: Exception) {
+                Log.w(TAG, "rebalanceExposure failed: ${e.message}")
+            }
+        }
+        return "ADAPTED • ${String.format(Locale.US, "%+.1f", targetEvBias)} EV • AWB"
+    }
+
+    /**
+     * Instant Blackmagic-style reset back to clean factory auto exposure, WB & center focus.
+     */
+    fun resetToAuto(): String {
+        manualExposureMode = false
+        aeLocked = false
+        awbLocked = false
+        wbMode = "auto"
+        rawSensorWb = false
+        afMode = "auto"
+        focusRegions = null
+        targetEvBias = -0.3
+        zoomRatio = 1.0f
+
+        val builder = previewBuilder
+        val session = captureSession
+        if (builder != null && session != null && cameraDevice != null) {
+            try {
+                applyManualParamsToBuilder(builder)
+                session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            } catch (e: Exception) {
+                Log.w(TAG, "resetToAuto failed: ${e.message}")
+            }
+        }
+        return "RESET • AUTO CINEMA (-0.3 EV • AWB)"
     }
 
     private fun applyManualParamsToBuilder(builder: CaptureRequest.Builder) {
@@ -967,6 +1026,10 @@ class ProCameraView(
         try {
             captureSession?.stopRepeating()
         } catch (_: Exception) {}
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {}
+        captureSession = null
 
         var ok = false
         try {
@@ -997,8 +1060,19 @@ class ProCameraView(
             if (recentClips.size > 15) recentClips.removeAt(recentClips.lastIndex)
         }
 
-        if (cameraDevice != null && textureView.isAvailable) {
-            createPreviewSession(null)
+        // Release stale frozen AWB/AE locks after recording so Samsung Exynos / MediaTek ISP
+        // NEVER carries a corrupted green chroma state into the next preview or take!
+        aeLocked = false
+        awbLocked = false
+        rawSensorWb = false
+        if (wbMode == "manual") wbMode = "auto"
+
+        if (!discard && cameraDevice != null && textureView.isAvailable) {
+            cameraHandler?.postDelayed({
+                if (cameraDevice != null && textureView.isAvailable && !isRecording) {
+                    createPreviewSession(null)
+                }
+            }, 140L)
         }
 
         return mapOf(

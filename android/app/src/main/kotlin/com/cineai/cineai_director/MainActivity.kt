@@ -85,6 +85,16 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
+                    "rebalanceExposure" -> {
+                        val ev = call.argument<Double>("ev") ?: -0.3
+                        val relock = call.argument<Boolean>("relock") ?: false
+                        result.success(cam?.rebalanceExposure(ev, relock) ?: "Rebalanced")
+                    }
+
+                    "resetToAuto" -> {
+                        result.success(cam?.resetToAuto() ?: "Reset to Auto")
+                    }
+
                     "setAnalysisConfig" -> {
                         val args = (call.arguments as? Map<*, *>)?.entries
                             ?.associate { (k, v) -> k.toString() to v } ?: emptyMap()

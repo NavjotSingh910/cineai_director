@@ -70,6 +70,28 @@ class CameraHardwareBridge {
     } catch (_) {}
   }
 
+  Future<String> rebalanceExposure({
+    double ev = -0.3,
+    bool relock = false,
+  }) async {
+    try {
+      final res = await _channel.invokeMethod<String>(
+        'rebalanceExposure',
+        {'ev': ev, 'relock': relock},
+      );
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return 'Rebalanced';
+  }
+
+  Future<String> resetToAuto() async {
+    try {
+      final res = await _channel.invokeMethod<String>('resetToAuto');
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return 'Reset to Auto';
+  }
+
   Future<void> setAnalysisConfig({
     required bool zebras,
     required bool peaking,

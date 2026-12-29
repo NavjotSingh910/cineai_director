@@ -11,6 +11,8 @@ import '../models/cine_models.dart';
 class CinemaOverlaysPainter extends CustomPainter {
   final LiveTelemetry telemetry;
   final double tiltDegrees;
+  final bool isFlatLay;
+  final bool isRecording;
   final bool showGrid;
   final bool showAnamorphic;
   final bool showZebras;
@@ -23,6 +25,8 @@ class CinemaOverlaysPainter extends CustomPainter {
   CinemaOverlaysPainter({
     required this.telemetry,
     required this.tiltDegrees,
+    this.isFlatLay = false,
+    this.isRecording = false,
     required this.showGrid,
     required this.showAnamorphic,
     required this.showZebras,
@@ -125,33 +129,58 @@ class CinemaOverlaysPainter extends CustomPainter {
       canvas.drawLine(Offset(0, size.height * 2 / 3),
           Offset(size.width, size.height * 2 / 3), gridPaint);
 
-      final isLevel = tiltDegrees.abs() < 1.8;
-      final levelPaint = Paint()
-        ..color = isLevel ? const Color(0xFF4ADE80) : const Color(0xFFFFB020)
-        ..strokeWidth = isLevel ? 2.2 : 1.6;
       final center = Offset(size.width * 0.5, size.height * 0.5);
-      // Fixed reference ticks
-      final refPaint = Paint()
-        ..color = Colors.white.withOpacity(0.45)
-        ..strokeWidth = 1.0;
-      canvas.drawLine(
-        Offset(center.dx - 52, center.dy),
-        Offset(center.dx - 44, center.dy),
-        refPaint,
-      );
-      canvas.drawLine(
-        Offset(center.dx + 44, center.dy),
-        Offset(center.dx + 52, center.dy),
-        refPaint,
-      );
+      if (isFlatLay) {
+        // Overhead / Flat-lay crosshair level (desk/food shots!)
+        final ringPaint = Paint()
+          ..color = const Color(0xFF4ADE80).withOpacity(0.85)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6;
+        canvas.drawCircle(center, 16, ringPaint);
+        canvas.drawLine(Offset(center.dx - 26, center.dy),
+            Offset(center.dx + 26, center.dy), ringPaint);
+        canvas.drawLine(Offset(center.dx, center.dy - 26),
+            Offset(center.dx, center.dy + 26), ringPaint);
+      } else {
+        final isLevel = tiltDegrees.abs() < 1.8;
+        final levelPaint = Paint()
+          ..color = isLevel ? const Color(0xFF4ADE80) : const Color(0xFFFFB020)
+          ..strokeWidth = isLevel ? 2.2 : 1.6;
+        // Fixed reference ticks
+        final refPaint = Paint()
+          ..color = Colors.white.withOpacity(0.45)
+          ..strokeWidth = 1.0;
+        canvas.drawLine(
+          Offset(center.dx - 52, center.dy),
+          Offset(center.dx - 44, center.dy),
+          refPaint,
+        );
+        canvas.drawLine(
+          Offset(center.dx + 44, center.dy),
+          Offset(center.dx + 52, center.dy),
+          refPaint,
+        );
 
-      canvas.save();
-      canvas.translate(center.dx, center.dy);
-      canvas.rotate(-tiltDegrees * (math.pi / 180.0));
-      canvas.drawLine(const Offset(-36, 0), const Offset(-10, 0), levelPaint);
-      canvas.drawLine(const Offset(10, 0), const Offset(36, 0), levelPaint);
-      canvas.drawCircle(Offset.zero, isLevel ? 3.2 : 2.0, levelPaint);
-      canvas.restore();
+        canvas.save();
+        canvas.translate(center.dx, center.dy);
+        canvas.rotate(-tiltDegrees * (math.pi / 180.0));
+        canvas.drawLine(const Offset(-36, 0), const Offset(-10, 0), levelPaint);
+        canvas.drawLine(const Offset(10, 0), const Offset(36, 0), levelPaint);
+        canvas.drawCircle(Offset.zero, isLevel ? 3.2 : 2.0, levelPaint);
+        canvas.restore();
+      }
+    }
+
+    // 4b. Blackmagic-style Red Tally Recording Frame Border
+    if (isRecording) {
+      final tallyPaint = Paint()
+        ..color = const Color(0xFFEF4444).withOpacity(0.85)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 4.0;
+      canvas.drawRect(
+        Rect.fromLTWH(2, 2, size.width - 4, size.height - 4),
+        tallyPaint,
+      );
     }
 
     // 5. Real On-Device ML Kit Face Brackets

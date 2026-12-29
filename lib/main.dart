@@ -130,7 +130,13 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   StreamSubscription<AccelerometerEvent>? _accelSub;
   StreamSubscription<GyroscopeEvent>? _gyroSub;
   double _tiltDegrees = 0.0;
+  bool _isFlatLay = false;
   DateTime? _lastGyroTime;
+
+  // Smart Light-Change Auto-Rebalance tracker (prevents blowout when room light turns ON mid-shot!)
+  double? _lockedBaselineLum;
+  int _lightJumpTicks = 0;
+  DateTime _lastRebalanceAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   // Tap-to-Focus Reticle
   Offset? _focusTapPoint;
@@ -221,9 +227,9 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
 
     _telemetrySub?.cancel();
     _telemetrySub = _hw.telemetryStream.listen((t) {
-      if (mounted) {
-        setState(() => _telemetry = t);
-      }
+      if (!mounted) return;
+      setState(() => _telemetry = t);
+      _checkSmartLightChange(t);
     });
 
     final caps = await _hw.getHardwareCapabilities();
@@ -248,9 +254,23 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
 
   void _initSensors() {
     _accelSub = accelerometerEventStream().listen((e) {
-      final angle = math.atan2(e.x, e.y) * (180.0 / math.pi);
-      if (mounted && (angle - _tiltDegrees).abs() > 0.35) {
-        setState(() => _tiltDegrees = angle.clamp(-45.0, 45.0));
+      final roll = _offlineAI.computeHorizonRollDeg(
+        ax: e.x,
+        ay: e.y,
+        az: e.z,
+      );
+      if (!mounted) return;
+      if (roll == null) {
+        if (!_isFlatLay) setState(() => _isFlatLay = true);
+        return;
+      }
+      // Butter-smooth low-pass filter across ALL 4 orientations (Portrait & Landscape!)
+      final smoothed = _tiltDegrees + (roll - _tiltDegrees) * 0.28;
+      if (_isFlatLay || (smoothed - _tiltDegrees).abs() > 0.22) {
+        setState(() {
+          _isFlatLay = false;
+          _tiltDegrees = smoothed.clamp(-45.0, 45.0);
+        });
       }
     });
 
@@ -288,10 +308,78 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   }
 
   Future<void> _applyCurrentSettings() async {
+    if (_settings.aeLocked || _settings.manualMode) {
+      _lockedBaselineLum = _telemetry.avgLum;
+      _lightJumpTicks = 0;
+    } else {
+      _lockedBaselineLum = null;
+      _lightJumpTicks = 0;
+    }
     final msg = await _hw.applySettings(_settings);
     if (mounted) {
       setState(() => _hwStatus = msg);
     }
+  }
+
+  /// Automatically rescues exposure/WB if someone turns a room light ON/OFF or sun breaks out
+  /// while AE/AWB is locked (fixes total white blowout seen in Tab S9 FE+ light-switch test!).
+  Future<void> _checkSmartLightChange(LiveTelemetry t) async {
+    if (_isScouting || (!_settings.aeLocked && !_settings.manualMode)) return;
+    final baseline = _lockedBaselineLum;
+    if (baseline == null) return;
+    final now = DateTime.now();
+    if (now.difference(_lastRebalanceAt).inMilliseconds < 1800) return;
+
+    final newEv = _offlineAI.detectLightChangeRebalance(
+      lockedBaselineLum: baseline,
+      current: t,
+    );
+    if (newEv != null) {
+      _lightJumpTicks++;
+      if (_lightJumpTicks >= 3) {
+        _lightJumpTicks = 0;
+        _lastRebalanceAt = now;
+        _lockedBaselineLum = t.avgLum;
+        final msg = await _hw.rebalanceExposure(ev: newEv, relock: false);
+        if (!mounted) return;
+        setState(() {
+          _settings = _settings.copyWith(
+            manualMode: false,
+            aeLocked: false,
+            awbLocked: false,
+            wbMode: 'auto',
+            rawSensorWb: false,
+            exposureCompensationEv: newEv,
+          );
+          _hwStatus = '⚡ Light changed — $msg';
+        });
+      }
+    } else {
+      _lightJumpTicks = 0;
+    }
+  }
+
+  Future<void> _handleDoubleTapReset() async {
+    HapticFeedback.mediumImpact();
+    _lockedBaselineLum = null;
+    _lightJumpTicks = 0;
+    final msg = await _hw.resetToAuto();
+    if (!mounted) return;
+    setState(() {
+      _settings = _settings.copyWith(
+        manualMode: false,
+        aeLocked: false,
+        awbLocked: false,
+        wbMode: 'auto',
+        rawSensorWb: false,
+        afMode: 'auto',
+        exposureCompensationEv: -0.3,
+        zoomRatio: 1.0,
+      );
+      _activeLens = '1x';
+      _focusTapPoint = null;
+      _hwStatus = msg;
+    });
   }
 
   /// One-Tap AUTO CINEMA: Sets Highlight-Priority EV, Factory-Safe WB Lock, 50Hz Anti-Flicker,
@@ -514,6 +602,14 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
       setState(() {
         _isRecording = false;
         _recordSeconds = 0;
+        // Native stopRecording resets AE/AWB locks cleanly to avoid Samsung green chroma leak
+        _settings = _settings.copyWith(
+          aeLocked: false,
+          awbLocked: false,
+          rawSensorWb: false,
+          wbMode: 'auto',
+        );
+        _lockedBaselineLum = null;
         _lastTakeReport = res['ok'] == true ? report : null;
         _hwStatus = res['ok'] == true
             ? 'Saved: $name (Score ${report.score}/100)'
@@ -1199,6 +1295,7 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                   defaultTargetPlatform == TargetPlatform.android)
                 GestureDetector(
                   onTapUp: (d) => _handleTapToFocus(d, constraints),
+                  onDoubleTap: _handleDoubleTapReset,
                   onScaleStart: (_) => _basePinchZoom = _settings.zoomRatio,
                   onScaleUpdate: (d) {
                     if ((d.scale - 1.0).abs() > 0.04) {
@@ -1262,6 +1359,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                   painter: CinemaOverlaysPainter(
                     telemetry: _telemetry,
                     tiltDegrees: _tiltDegrees,
+                    isFlatLay: _isFlatLay,
+                    isRecording: _isRecording,
                     showGrid: _showGrid,
                     showAnamorphic: _showAnamorphic,
                     showZebras: _showZebras,
