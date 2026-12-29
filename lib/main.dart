@@ -14,6 +14,7 @@ import 'services/voice_director_service.dart';
 import 'widgets/cinema_overlays.dart';
 import 'widgets/director_sheets.dart';
 import 'widgets/pro_wheel_slider.dart';
+import 'widgets/take_report_banner.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -148,10 +149,18 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   Timer? _scoutTimer;
   ScenePlan? _activePlan;
 
-  // Recording
+  // Recording + v3.0 Smart Take Scoring & Timer
   bool _isRecording = false;
   int _recordSeconds = 0;
   Timer? _recordTimer;
+  Timer? _takeSampleTimer;
+  final List<RecordingSample> _takeSamples = [];
+  TakeReport? _lastTakeReport;
+  int _countdownSec = 0; // 0 = off, 3s, 5s
+  int _countdownLeft = 0;
+  Timer? _countdownTimer;
+  double _liveShakeRate = 0.0;
+  ShotIntent _shotIntent = ShotIntent.auto;
 
   @override
   void initState() {
@@ -257,7 +266,9 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
 
       // Dominant horizontal pan axis across portrait/landscape
       final rotRate = math.max(e.y.abs(), e.x.abs());
-      if (rotRate < 0.08) return; // Ignore sensor noise floor
+      _liveShakeRate = (_liveShakeRate * 0.65) +
+          (math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z) * 0.35);
+      if (!_isScouting || rotRate < 0.08) return; // Ignore sensor noise floor
       final deltaDeg = rotRate * dt * (180.0 / math.pi);
       setState(() {
         _scoutYawDeg = (_scoutYawDeg + deltaDeg).clamp(0.0, 360.0);
@@ -292,16 +303,41 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
       capabilities: _caps,
       current: _settings,
       india50HzGrid: _india50Hz,
+      intent: _shotIntent,
+      avgShakeRate: _liveShakeRate,
       lockNow: true,
     );
     setState(() => _settings = tuned);
     await _applyCurrentSettings();
     if (_voiceEnabled) {
       _voice.speak(
-        'Auto Cinema locked at ${tuned.exposureCompensationEv.toStringAsFixed(1)} EV, ${tuned.fps} fps.',
+        '${_shotIntent.fullLabel} locked at ${tuned.exposureCompensationEv.toStringAsFixed(1)} EV, ${tuned.fps} fps.',
         force: true,
       );
     }
+  }
+
+  Future<void> _selectShotIntent(ShotIntent intent) async {
+    HapticFeedback.selectionClick();
+    setState(() => _shotIntent = intent);
+    final tuned = _offlineAI.buildAutoCinemaSettings(
+      telemetry: _telemetry,
+      capabilities: _caps,
+      current: _settings,
+      india50HzGrid: _india50Hz,
+      intent: intent,
+      avgShakeRate: _liveShakeRate,
+      lockNow: false,
+    );
+    setState(() => _settings = tuned);
+    await _applyCurrentSettings();
+  }
+
+  void _cycleCountdown() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _countdownSec = _countdownSec == 0 ? 3 : (_countdownSec == 3 ? 5 : 0);
+    });
   }
 
   /// One-Tap AE/AF/AWB LOCK toggle right on the viewfinder rail.
@@ -410,6 +446,7 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
       capabilities: _caps,
       india50HzGrid: _india50Hz,
       language: _language,
+      intent: _shotIntent,
       preferredLut: _settings.lut,
       recordQuality: _settings.recordQuality,
     );
@@ -420,6 +457,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
         apiKey: _geminiApiKey,
         panSamples: _panSamples,
         offlineBaseline: offlinePlan,
+        intent: _shotIntent,
+        language: _language,
       );
       if (hybrid != null) {
         finalPlan = hybrid;
@@ -453,38 +492,110 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
     });
   }
 
-  // --- RECORDING ---
+  // --- RECORDING (with Countdown Timer + Live Stability Sampling + Instant Take Report) ---
   Future<void> _toggleRecording() async {
+    if (_countdownLeft > 0) {
+      _countdownTimer?.cancel();
+      setState(() => _countdownLeft = 0);
+      return;
+    }
     HapticFeedback.mediumImpact();
     if (_isRecording) {
       _recordTimer?.cancel();
+      _takeSampleTimer?.cancel();
+      final recordedDur = _recordSeconds;
       final res = await _hw.stopRecording();
       final name = (res['name'] ?? 'clip.mp4').toString();
+      final report = _offlineAI.evaluateRecordedTake(
+        samples: List<RecordingSample>.from(_takeSamples),
+        durationSec: recordedDur,
+        language: _language,
+      );
       setState(() {
         _isRecording = false;
         _recordSeconds = 0;
+        _lastTakeReport = res['ok'] == true ? report : null;
         _hwStatus = res['ok'] == true
-            ? 'Saved to Gallery: $name'
+            ? 'Saved: $name (Score ${report.score}/100)'
             : 'Stop warning: ${res['error'] ?? 'check clip'}';
       });
-    } else {
-      final res = await _hw.startRecording(
-        quality: _settings.recordQuality,
-        fps: _settings.fps,
-      );
-      if (res['ok'] == true) {
-        setState(() {
-          _isRecording = true;
-          _recordSeconds = 0;
-          _activeWheel = _WheelControl.none;
-        });
-        _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-          if (mounted) setState(() => _recordSeconds++);
-        });
-      } else {
-        setState(() => _hwStatus = 'REC failed: ${res['error'] ?? 'unknown'}');
+      if (_voiceEnabled && res['ok'] == true) {
+        _voice.speak('Take score ${report.score} out of 100. ${report.verdict}.',
+            force: true);
       }
+    } else if (_countdownSec > 0) {
+      setState(() {
+        _countdownLeft = _countdownSec;
+        _lastTakeReport = null;
+      });
+      _countdownTimer?.cancel();
+      _countdownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted) {
+          t.cancel();
+          return;
+        }
+        HapticFeedback.selectionClick();
+        if (_countdownLeft <= 1) {
+          t.cancel();
+          setState(() => _countdownLeft = 0);
+          _beginActualRecording();
+        } else {
+          setState(() => _countdownLeft--);
+        }
+      });
+    } else {
+      await _beginActualRecording();
     }
+  }
+
+  Future<void> _beginActualRecording() async {
+    _takeSamples.clear();
+    final res = await _hw.startRecording(
+      quality: _settings.recordQuality,
+      fps: _settings.fps,
+    );
+    if (res['ok'] == true) {
+      setState(() {
+        _isRecording = true;
+        _recordSeconds = 0;
+        _lastTakeReport = null;
+        _activeWheel = _WheelControl.none;
+      });
+      _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() => _recordSeconds++);
+      });
+      _takeSampleTimer =
+          Timer.periodic(const Duration(milliseconds: 500), (_) {
+        if (!_isRecording) return;
+        _takeSamples.add(RecordingSample(
+          highlightClipPct: _telemetry.highlightClipPct,
+          shadowClipPct: _telemetry.shadowClipPct,
+          avgLum: _telemetry.avgLum,
+          focusSharpness: _telemetry.focusSharpness,
+          tiltDegAbs: _tiltDegrees.abs(),
+          shakeRate: _liveShakeRate,
+        ));
+      });
+    } else {
+      setState(() => _hwStatus = 'REC failed: ${res['error'] ?? 'unknown'}');
+    }
+  }
+
+  Future<void> _applyTakeFix() async {
+    final report = _lastTakeReport;
+    if (report == null) return;
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _settings = _settings.copyWith(
+        exposureCompensationEv:
+            (_settings.exposureCompensationEv + report.suggestedEvDelta)
+                .clamp(-2.0, 2.0),
+        aeLocked: report.suggestLock ? true : _settings.aeLocked,
+        awbLocked: report.suggestLock ? true : _settings.awbLocked,
+      );
+      _lastTakeReport = null;
+    });
+    await _applyCurrentSettings();
   }
 
   // --- LENS / FOCUS / ZOOM ---
@@ -1054,6 +1165,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _recordTimer?.cancel();
+    _takeSampleTimer?.cancel();
+    _countdownTimer?.cancel();
     _scoutTimer?.cancel();
     _focusHideTimer?.cancel();
     _telemetrySub?.cancel();
@@ -1069,6 +1182,8 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
       telemetry: _telemetry,
       tiltDegrees: _tiltDegrees,
       manualMode: _settings.manualMode,
+      intent: _shotIntent,
+      language: _language,
       hasZebras: _showZebras,
     );
     final topCue = cues.first;
@@ -1219,13 +1334,15 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                             ),
                             child: Text(
                               _isRecording
-                                  ? '● REC ${(_recordSeconds ~/ 60).toString().padLeft(2, '0')}:${(_recordSeconds % 60).toString().padLeft(2, '0')}'
+                                  ? '● ${(_recordSeconds ~/ 60).toString().padLeft(2, '0')}:${(_recordSeconds % 60).toString().padLeft(2, '0')} • ${_liveShakeRate < 0.25 ? "STEADY" : (_liveShakeRate < 0.7 ? "MOVING" : "SHAKE!")}'
                                   : '${_settings.recordQuality.toUpperCase()} • ${_india50Hz ? "50Hz" : "60Hz"}',
                               style: TextStyle(
                                 fontSize: 10,
                                 fontWeight: FontWeight.bold,
                                 color: _isRecording
-                                    ? Colors.redAccent
+                                    ? (_liveShakeRate >= 0.7
+                                        ? const Color(0xFFFFB020)
+                                        : Colors.redAccent)
                                     : Colors.white,
                                 fontFeatures: const [
                                   FontFeature.tabularFigures()
@@ -1234,6 +1351,35 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                             ),
                           ),
                           const Spacer(),
+                          GestureDetector(
+                            onTap: _cycleCountdown,
+                            child: Container(
+                              margin: const EdgeInsets.only(right: 2),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: _countdownSec > 0
+                                    ? const Color(0xFFFFB020).withOpacity(0.28)
+                                    : Colors.black.withOpacity(0.65),
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(
+                                  color: _countdownSec > 0
+                                      ? const Color(0xFFFFB020)
+                                      : Colors.white24,
+                                ),
+                              ),
+                              child: Text(
+                                _countdownSec == 0 ? '0s' : '${_countdownSec}s',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: _countdownSec > 0
+                                      ? const Color(0xFFFFB020)
+                                      : Colors.white70,
+                                ),
+                              ),
+                            ),
+                          ),
                           _topIcon(
                             icon: _voiceEnabled
                                 ? Icons.record_voice_over
@@ -1302,11 +1448,18 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                             ),
                           ),
                           const SizedBox(width: 8),
-                          LiveHistogramWidget(
-                            telemetry: _telemetry,
-                            rgbMode: _rgbHistogram,
-                            onToggleMode: () =>
-                                setState(() => _rgbHistogram = !_rgbHistogram),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              LiveHistogramWidget(
+                                telemetry: _telemetry,
+                                rgbMode: _rgbHistogram,
+                                onToggleMode: () => setState(
+                                    () => _rgbHistogram = !_rgbHistogram),
+                              ),
+                              const SizedBox(height: 3),
+                              _buildLiveEvBar(),
+                            ],
                           ),
                         ],
                       ),
@@ -1418,6 +1571,40 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                               ),
                             ),
 
+                          if (_countdownLeft > 0)
+                            Center(
+                              child: Text(
+                                '$_countdownLeft',
+                                style: TextStyle(
+                                  fontSize: 112,
+                                  fontWeight: FontWeight.w900,
+                                  color:
+                                      const Color(0xFFFFB020).withOpacity(0.92),
+                                  shadows: const [
+                                    Shadow(
+                                      color: Colors.black87,
+                                      blurRadius: 24,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+
+                          if (_lastTakeReport != null &&
+                              !_isRecording &&
+                              !_isScouting)
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 8,
+                              child: TakeReportBanner(
+                                report: _lastTakeReport!,
+                                onDismiss: () =>
+                                    setState(() => _lastTakeReport = null),
+                                onApplyFix: _applyTakeFix,
+                              ),
+                            ),
+
                           if (_isAnalyzing)
                             Center(
                               child: Container(
@@ -1461,6 +1648,53 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          // v3.0 Smart Shot-Intent Strip (1-tap AI tuning for exact shot type!)
+                          if (_activeWheel == _WheelControl.none &&
+                              !_isScouting &&
+                              !_isRecording)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: ShotIntent.values.map((intent) {
+                                    final active = _shotIntent == intent;
+                                    return GestureDetector(
+                                      onTap: () => _selectShotIntent(intent),
+                                      child: Container(
+                                        margin: const EdgeInsets.symmetric(
+                                            horizontal: 3),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 9, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: active
+                                              ? const Color(0xFF38BDF8)
+                                              : Colors.black.withOpacity(0.55),
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: active
+                                                ? const Color(0xFF38BDF8)
+                                                : Colors.white24,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          intent.shortLabel,
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: active
+                                                ? Colors.black
+                                                : Colors.white70,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }).toList(),
+                                ),
+                              ),
+                            ),
+
                           // One-Tap Beginner Simple Bar: AUTO CINEMA | Lens Pills | PRO Wheels Toggle
                           if (_activeWheel == _WheelControl.none && !_isScouting)
                             Padding(
@@ -1714,6 +1948,61 @@ class _CinemaHomeScreenState extends State<CinemaHomeScreen>
             ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildLiveEvBar() {
+    final norm =
+        ((_settings.exposureCompensationEv + 2.0) / 4.0).clamp(0.0, 1.0);
+    final label =
+        '${_settings.exposureCompensationEv >= 0 ? "+" : ""}${_settings.exposureCompensationEv.toStringAsFixed(1)} EV';
+    return Container(
+      width: 112,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.68),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 8,
+            width: double.infinity,
+            child: Stack(
+              alignment: Alignment.centerLeft,
+              children: [
+                Container(height: 2, width: double.infinity, color: Colors.white24),
+                Positioned(
+                  left: 49,
+                  child: Container(width: 1.5, height: 8, color: Colors.white60),
+                ),
+                Positioned(
+                  left: (norm * 92).clamp(0.0, 92.0),
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFFFB020),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 1),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 8,
+              color: Colors.white70,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
       ),
     );
   }

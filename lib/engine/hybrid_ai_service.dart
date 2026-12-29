@@ -13,6 +13,8 @@ class HybridAIService {
     required String apiKey,
     required List<PanSample> panSamples,
     required ScenePlan offlineBaseline,
+    ShotIntent intent = ShotIntent.auto,
+    DirectorLanguage language = DirectorLanguage.english,
   }) async {
     final frames = panSamples.where((s) => s.jpegBytes != null).toList();
     if (apiKey.trim().isEmpty || frames.isEmpty) return null;
@@ -33,8 +35,10 @@ class HybridAIService {
       final parts = <Map<String, dynamic>>[
         {
           'text': '''
-You are a master mobile cinematographer and director.
+You are a master mobile cinematographer and practical video coach.
 The user just performed a live 360° pan scout of their location.
+Reply strictly in ${language.label} (keep short, punchy, practical—no jargon).
+User Shot Intent: ${intent.fullLabel} (${intent.subtitle})
 Offline on-device sensor + ML Kit summary:
 - Scene: ${offlineBaseline.sceneType}
 - Key Light angle: ${mapInfo?.keyLightYawDeg.round() ?? 0}°
@@ -44,13 +48,13 @@ Offline on-device sensor + ML Kit summary:
 
 Inspect the attached 360° keyframe photos and return STRICT JSON ONLY (no markdown fences):
 {
-  "headlineAdvice": "One punchy 1-sentence director instruction naming actual objects/windows/lighting you see",
+  "headlineAdvice": "One punchy 1-sentence director instruction naming actual objects/screens/windows you see",
   "cinemaScore": 86,
   "tricks": [
     {"category": "Where to Shoot", "title": "Short title", "detail": "Exact spot & angle using visible room/outdoor landmarks"},
-    {"category": "Camera Angle", "title": "Short title", "detail": "Exact height, lens, framing, and headroom tip"},
-    {"category": "Camera Movement", "title": "Short title", "detail": "Exact move (push-in, orbit, whip-pan, lock-off) suited to this space"},
-    {"category": "Pro Hack", "title": "Short title", "detail": "Specific foreground, reflection, practical light, or clutter trick"}
+    {"category": "Clutter & Lighting Fix", "title": "Short title", "detail": "Exact cables/bottles/glare/screen/lamp trick for THIS scene"},
+    {"category": "Camera Movement", "title": "Short title", "detail": "Exact move (push-in, orbit, pull-back, lock-off) suited to this space"},
+    {"category": "Pro Hack", "title": "Short title", "detail": "One memorable Netflix-style depth or framing trick for this shot"}
   ]
 }
 '''

@@ -1,7 +1,7 @@
 name: cineai_director
 description: Pro-grade 100% Offline Inbuilt AI Cinematic Videography Camera & Director App with real Camera2 manual control, live 360° pan scout, ML Kit face detection, Voice Director TTS, and optional Hybrid Cloud AI toggle.
 publish_to: 'none'
-version: 2.1.0+3
+version: 3.0.0+4
 
 environment:
   sdk: '>=3.3.0 <4.0.0'

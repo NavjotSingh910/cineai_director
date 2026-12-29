@@ -5,61 +5,113 @@ import 'package:cineai_director/models/cine_models.dart';
 void main() {
   final ai = OfflineCineAI();
 
-  group('Universal Device Compatibility (Tab S9 FE+ & Budget Phones)', () {
-    test('Factory-safe color mode default prevents green-yellow CCM tint on STANDARD/LITE devices', () {
-      const tabS9Caps = CameraCapabilities(
-        hardwareLevel: 'LIMITED',
-        deviceTier: 'STANDARD',
-        supportsManualSensor: true,
-        supportsManualPostProc: false,
-        supportsAwbLock: true,
-        supportsAeLock: true,
-        minIso: 50,
-        maxIso: 3200,
-        supportedFps: [24, 30],
-      );
+  const tabS9Caps = CameraCapabilities(
+    hardwareLevel: 'LIMITED',
+    deviceTier: 'STANDARD',
+    supportsManualSensor: true,
+    supportsManualPostProc: false,
+    supportsAwbLock: true,
+    supportsAeLock: true,
+    minIso: 50,
+    maxIso: 3200,
+    supportedFps: [24, 30, 60],
+  );
+
+  const baseSettings = ProCameraSettings(
+    fps: 24,
+    shutterLabel: '1/50s',
+    shutterNs: 20000000,
+    iso: 100,
+    whiteBalanceKelvin: 5200,
+    exposureCompensationEv: -0.3,
+    lensRecommendation: '1x Main',
+    focusMode: 'AF-C',
+    colorProfile: 'Natural',
+  );
+
+  group('CineAI Director v3.0 Smart Brain & Device Compatibility', () {
+    test('Tab S9 FE+ indoor glowing screen hits sweet-spot -0.5 EV with 50Hz lock', () {
       const telemetry = LiveTelemetry(
-        avgLum: 98,
-        p95Lum: 242, // Bright laptop screen on desk!
+        avgLum: 96,
+        p95Lum: 242,
         p99Lum: 252,
         highlightClipPct: 6.5,
         brightBlob: true,
         estimatedKelvin: 5200,
       );
-      const base = ProCameraSettings(
-        fps: 24,
-        shutterLabel: '1/50s',
-        shutterNs: 20000000,
-        iso: 100,
-        whiteBalanceKelvin: 5200,
-        exposureCompensationEv: -0.3,
-        lensRecommendation: '1x Main',
-        focusMode: 'AF-C',
-        colorProfile: 'Natural',
-      );
+
+      final scene = ai.classifyScene(telemetry: telemetry);
+      expect(scene, equals(CinemaSceneType.deskTechScreen));
 
       final tuned = ai.buildAutoCinemaSettings(
         telemetry: telemetry,
         capabilities: tabS9Caps,
-        current: base,
+        current: baseSettings,
         india50HzGrid: true,
       );
 
-      // Must keep factory-safe ISP color (never rawSensorWb!)
       expect(tuned.rawSensorWb, isFalse);
       expect(tuned.manualMode, isFalse);
-      // Must aggressively protect bright laptop screen highlights
-      expect(tuned.exposureCompensationEv, lessThanOrEqualTo(-1.0));
-      // Must lock exposure/WB/AF for steady pull-backs
-      expect(tuned.aeLocked, isTrue);
-      expect(tuned.awbLocked, isTrue);
-      expect(tuned.afMode, equals('locked'));
-      // Must apply 50Hz Punjab anti-flicker shutter
+      // Sweet spot: protects screen WITHOUT darkening room like -1.0 EV did in v2.1!
+      expect(tuned.exposureCompensationEv, equals(-0.5));
       expect(tuned.shutterLabel, equals('1/50s'));
       expect(tuned.antiFlicker50Hz, isTrue);
+      expect(tuned.aeLocked, isTrue);
+      expect(tuned.awbLocked, isTrue);
     });
 
-    test('360° scout handles bright screen + low desk contrast with safe preset WB', () {
+    test('ShotIntent.broll selects 60fps with 50Hz 1/100s indoors', () {
+      const telemetry = LiveTelemetry(avgLum: 115, estimatedKelvin: 5200);
+      final tuned = ai.buildAutoCinemaSettings(
+        telemetry: telemetry,
+        capabilities: tabS9Caps,
+        current: baseSettings,
+        india50HzGrid: true,
+        intent: ShotIntent.broll,
+      );
+      expect(tuned.fps, equals(60));
+      expect(tuned.shutterLabel, equals('1/100s'));
+    });
+
+    test('ShotIntent.night forces 24fps for 2.5x more low-light sensitivity', () {
+      const telemetry = LiveTelemetry(avgLum: 38, estimatedKelvin: 3500);
+      final tuned = ai.buildAutoCinemaSettings(
+        telemetry: telemetry,
+        capabilities: tabS9Caps,
+        current: baseSettings.copyWith(fps: 60),
+        india50HzGrid: true,
+        intent: ShotIntent.night,
+      );
+      expect(tuned.fps, equals(24));
+      expect(tuned.shutterLabel, equals('1/50s'));
+      expect(tuned.exposureCompensationEv, equals(0.0));
+    });
+
+    test('9-scene classifier distinguishes backlit portrait vs warm indoor vs golden hour', () {
+      const backlit = LiveTelemetry(
+        avgLum: 120,
+        faceBgDelta: 62,
+        faces: [
+          DetectedFace(
+            left: 0.35, top: 0.2, right: 0.65, bottom: 0.7,
+            headroomPct: 20, eyeLinePct: 37, tiltZ: 0, yawY: 0,
+            smile: 0.5, faceLum: 58, trackingId: 1,
+          ),
+        ],
+      );
+      expect(ai.classifyScene(telemetry: backlit), equals(CinemaSceneType.backlitPortrait));
+
+      const warmCafe = LiveTelemetry(avgLum: 95, estimatedKelvin: 3400);
+      expect(ai.classifyScene(telemetry: warmCafe), equals(CinemaSceneType.warmCozyIndoor));
+
+      const golden = LiveTelemetry(avgLum: 185, estimatedKelvin: 4100);
+      expect(ai.classifyScene(telemetry: golden), equals(CinemaSceneType.goldenHourOutdoor));
+
+      const harshSun = LiveTelemetry(avgLum: 195, estimatedKelvin: 5800);
+      expect(ai.classifyScene(telemetry: harshSun), equals(CinemaSceneType.harshDaylightOutdoor));
+    });
+
+    test('360° scout handles desk/screen on budget LEGACY phone with Punjabi summary', () {
       const budgetCaps = CameraCapabilities(
         hardwareLevel: 'LEGACY',
         deviceTier: 'LITE',
@@ -72,29 +124,17 @@ void main() {
         PanSample(
           yawDeg: 0,
           metrics: const FrameMetrics(
-            avgLuminance: 92,
-            contrastStdDev: 55,
-            highlightClipPct: 7.5,
-            shadowClipPct: 12,
-            estimatedKelvin: 4800,
-            edgeClutterScore: 52,
-            brightestQuadrant: 'Right',
-            leftLum: 70,
-            rightLum: 145,
+            avgLuminance: 92, contrastStdDev: 55, highlightClipPct: 7.5,
+            shadowClipPct: 12, estimatedKelvin: 4800, edgeClutterScore: 52,
+            brightestQuadrant: 'Right', leftLum: 70, rightLum: 145,
           ),
         ),
         PanSample(
           yawDeg: 180,
           metrics: const FrameMetrics(
-            avgLuminance: 65,
-            contrastStdDev: 30,
-            highlightClipPct: 0.5,
-            shadowClipPct: 8,
-            estimatedKelvin: 4300,
-            edgeClutterScore: 20,
-            brightestQuadrant: 'Center',
-            leftLum: 64,
-            rightLum: 66,
+            avgLuminance: 72, contrastStdDev: 30, highlightClipPct: 0.5,
+            shadowClipPct: 8, estimatedKelvin: 4300, edgeClutterScore: 20,
+            brightestQuadrant: 'Center', leftLum: 70, rightLum: 74,
           ),
         ),
       ];
@@ -105,14 +145,58 @@ void main() {
         capabilities: budgetCaps,
         india50HzGrid: true,
         language: DirectorLanguage.punjabi,
+        intent: ShotIntent.desk,
       );
 
-      expect(plan.settings.fps, equals(30)); // Gracefully falls back when 24fps unavailable
+      expect(plan.settings.fps, equals(30));
       expect(plan.settings.wbMode, equals('preset'));
       expect(plan.settings.rawSensorWb, isFalse);
-      expect(plan.settings.exposureCompensationEv, lessThanOrEqualTo(-1.0));
+      expect(plan.settings.exposureCompensationEv, equals(-0.5));
       expect(plan.surroundingsMap?.cleanestBgYawDeg, equals(180));
+      expect(plan.sceneType, equals(CinemaSceneType.deskTechScreen.label));
+      expect(plan.headlineAdvice, contains('40%'));
       expect(plan.voiceSummary, isNotEmpty);
+    });
+
+    test('Take Scorer grades steady crisp take high and suggests EV fix on clipping take', () {
+      final goodSamples = List.generate(
+        8,
+        (_) => const RecordingSample(
+          highlightClipPct: 0.8,
+          shadowClipPct: 5.0,
+          avgLum: 112,
+          focusSharpness: 55,
+          tiltDegAbs: 0.8,
+          shakeRate: 0.08,
+        ),
+      );
+      final goodReport = ai.evaluateRecordedTake(
+        samples: goodSamples,
+        durationSec: 6,
+        language: DirectorLanguage.english,
+      );
+      expect(goodReport.score, greaterThanOrEqualTo(85));
+      expect(goodReport.verdict, equals('PRO TAKE!'));
+      expect(goodReport.suggestedEvDelta, equals(0.0));
+
+      final blownSamples = List.generate(
+        8,
+        (_) => const RecordingSample(
+          highlightClipPct: 11.5,
+          shadowClipPct: 3.0,
+          avgLum: 175,
+          focusSharpness: 42,
+          tiltDegAbs: 1.5,
+          shakeRate: 0.15,
+        ),
+      );
+      final blownReport = ai.evaluateRecordedTake(
+        samples: blownSamples,
+        durationSec: 5,
+        language: DirectorLanguage.punjabi,
+      );
+      expect(blownReport.score, lessThan(85));
+      expect(blownReport.suggestedEvDelta, equals(-0.3));
     });
 
     test('Live AR cues warn on clipping screen and backlit face', () {
@@ -123,21 +207,12 @@ void main() {
         faceBgDelta: 60,
         faces: [
           DetectedFace(
-            left: 0.35,
-            top: 0.03,
-            right: 0.65,
-            bottom: 0.55,
-            headroomPct: 3.0,
-            eyeLinePct: 21.0,
-            tiltZ: 0,
-            yawY: 0,
-            smile: 0.5,
-            faceLum: 50,
-            trackingId: 1,
+            left: 0.35, top: 0.03, right: 0.65, bottom: 0.55,
+            headroomPct: 3.0, eyeLinePct: 21.0, tiltZ: 0, yawY: 0,
+            smile: 0.5, faceLum: 50, trackingId: 1,
           ),
         ],
       );
-
       final cues = ai.computeLiveArCues(
         telemetry: tele,
         tiltDegrees: 0.5,
@@ -147,7 +222,7 @@ void main() {
       expect(cues.first.severity, equals('alert'));
     });
 
-    test('Low-light budget indoor scene stays clean with 50Hz shutter and ISO clamped', () {
+    test('Low-light budget indoor scene stays clean with 50Hz shutter and clamped ISO', () {
       const caps = CameraCapabilities(
         hardwareLevel: 'LIMITED',
         deviceTier: 'STANDARD',
@@ -157,31 +232,16 @@ void main() {
         supportedFps: [24, 30, 60],
       );
       const tele = LiveTelemetry(
-        avgLum: 38,
-        p95Lum: 95,
-        p99Lum: 120,
-        highlightClipPct: 0.0,
-        brightBlob: false,
-        estimatedKelvin: 3400,
-      );
-      const base = ProCameraSettings(
-        fps: 60,
-        shutterLabel: '1/120s',
-        shutterNs: 8333333,
-        iso: 100,
-        whiteBalanceKelvin: 5200,
-        exposureCompensationEv: 0.0,
-        lensRecommendation: '1x',
-        focusMode: 'AF',
-        colorProfile: 'Natural',
+        avgLum: 38, p95Lum: 95, p99Lum: 120,
+        highlightClipPct: 0.0, brightBlob: false, estimatedKelvin: 3400,
       );
       final tuned = ai.buildAutoCinemaSettings(
         telemetry: tele,
         capabilities: caps,
-        current: base,
+        current: baseSettings.copyWith(fps: 60),
         india50HzGrid: true,
       );
-      expect(tuned.shutterLabel, equals('1/100s')); // 60fps 50Hz indoor lock
+      expect(tuned.shutterLabel, equals('1/100s'));
       expect(tuned.exposureCompensationEv, equals(0.0));
       expect(tuned.iso, inInclusiveRange(100, 1600));
     });

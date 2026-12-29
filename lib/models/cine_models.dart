@@ -23,6 +23,83 @@ enum ShootStyle {
   const ShootStyle(this.shortLabel, this.label, this.fps, this.subtitle);
 }
 
+/// One-tap Shot Intent so the AI instantly optimizes exposure, FPS, LUT & coaching
+/// for what the user is actually filming.
+enum ShotIntent {
+  auto('AUTO', 'Smart Auto', 'AI auto-detects scene & picks best settings'),
+  person('PERSON', 'Portrait / Vlog', 'Skin-safe exposure, eye-line & face AF'),
+  desk('DESK', 'Product / Tech', 'Screen-safe EV, crisp text & zero glare'),
+  broll('B-ROLL', 'Travel / B-Roll', 'Silky 60fps slow-mo & parallax moves'),
+  night('NIGHT', 'Night / Low-Light', 'Cleanest 24fps light gathering & steady cues');
+
+  final String shortLabel;
+  final String fullLabel;
+  final String subtitle;
+  const ShotIntent(this.shortLabel, this.fullLabel, this.subtitle);
+}
+
+/// 9 real-world cinema scenes classified 100% offline by OfflineCineAI v3.0.
+enum CinemaSceneType {
+  talkingHeadPortrait('Talking Head / Portrait'),
+  backlitPortrait('Backlit Portrait'),
+  deskTechScreen('Desk / Screen / Tech'),
+  goldenHourOutdoor('Golden Hour / Warm Outdoor'),
+  harshDaylightOutdoor('Bright Outdoor Daylight'),
+  nightNeonLowLight('Night / Low-Light'),
+  warmCozyIndoor('Warm Cozy Indoor'),
+  movingAction('Moving / Action Shot'),
+  cleanMinimalBroll('Balanced Indoor / B-Roll');
+
+  final String label;
+  const CinemaSceneType(this.label);
+}
+
+/// Instant post-recording "Dailies" report scored from real live telemetry sampled during the take.
+class TakeReport {
+  final int score; // 0..100
+  final String verdict; // "PRO TAKE!" | "GOOD TAKE" | "NEEDS TWEAK"
+  final int durationSec;
+  final int stabilityPct; // 0..100
+  final int sharpnessPct; // 0..100
+  final double highlightClipAvg;
+  final double horizonErrAvg;
+  final String tip;
+  final double suggestedEvDelta; // e.g. -0.3 or +0.3 or 0.0
+  final bool suggestLock;
+
+  const TakeReport({
+    required this.score,
+    required this.verdict,
+    required this.durationSec,
+    required this.stabilityPct,
+    required this.sharpnessPct,
+    required this.highlightClipAvg,
+    required this.horizonErrAvg,
+    required this.tip,
+    this.suggestedEvDelta = 0.0,
+    this.suggestLock = false,
+  });
+}
+
+/// Sample captured every ~0.5s during active video recording for Take Scoring.
+class RecordingSample {
+  final double highlightClipPct;
+  final double shadowClipPct;
+  final double avgLum;
+  final double focusSharpness;
+  final double tiltDegAbs;
+  final double shakeRate; // rad/s magnitude from gyroscope
+
+  const RecordingSample({
+    required this.highlightClipPct,
+    required this.shadowClipPct,
+    required this.avgLum,
+    required this.focusSharpness,
+    required this.tiltDegAbs,
+    required this.shakeRate,
+  });
+}
+
 enum DirectorLanguage {
   english('English', 'en-IN', 'EN'),
   hindi('Hindi (हिन्दी)', 'hi-IN', 'HI'),

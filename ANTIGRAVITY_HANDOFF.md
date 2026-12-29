@@ -97,3 +97,14 @@ Real test clip (`sample test/video_2026-12-29_22-21-42.mp4`) confirmed exact `24
 - **Greenish-yellow WB/CCM shift eliminated:** `ColorScience.kt` + `ProCameraView.kt` now default to **Factory-Safe Cinema WB** (calibrated `CONTROL_AWB_MODE` presets + `CONTROL_AWB_LOCK` + sensor's native Color Correction Matrix intact). Raw `RGGB` manual gains are strictly opt-in for verified `LEVEL_3` devices only.
 - **Highlight-Priority Metering (`p95Lum` / `p99Lum` / `brightBlob`):** Prevents bright laptop screens, windows, and skies from clipping white even in dark rooms.
 - **Universal Device Tiering & Beginner-Simple UX:** Auto-adapts analysis throttle (`PRO` / `STANDARD` / `LITE`) and `MediaRecorder` resolution cascade (`4K -> 1080p -> 720p`) so budget phones and tablets run smoothly. Added one-tap **`AUTO CINEMA`**, one-tap **`LOCK` (`AE/AF/AWB`)**, collapsible **`PRO`** wheels, automated `flutter test` CI suite (`test/offline_cine_ai_test.dart`), and standalone Chrome simulator (`virtual_cine_lab.html`).
+
+---
+
+## 7. v3.0 Smart & Practical Upgrade (Post 3-Way Tab S9 FE+ Benchmark)
+3-way controlled benchmark (`phone normal cam.mp4` vs `360 off.mp4` vs `360 on.mp4`) confirmed v2.1 eliminated the greenish-yellow tint, locked exact `24fps` cinema cadence, stayed flicker-free indoors, and delivered sharper focus/highlights than stock Samsung camera. Only tuning issue: `360 on.mp4` was ~0.5 stops slightly dark indoors (`-1.0 EV`).
+- **9-Scene Smart Offline AI Classifier (`CinemaSceneType`):** Talking Head, Backlit Portrait, Desk/Screen/Tech, Golden Hour, Harsh Daylight, Night/Low-Light, Warm Cozy Indoor, Moving Action, Clean B-Roll.
+- **Calibrated Indoor Sweet-Spot Exposure:** `-0.5 EV` max for indoor glowing screens/lamps (saves highlights while keeping rooms bright & clean).
+- **One-Tap Shot Intent Strip (`AUTO` / `PERSON` / `DESK` / `B-ROLL` / `NIGHT`):** Instantly adapts FPS, shutter, EV, LUT, AR cues & Hybrid Gemini prompt.
+- **Instant Post-Recording Take Scorer ("Dailies" `TakeReportBanner`):** Scores stability, sharpness, highlight clip %, tilt error, and gives a 1-tap `APPLY FIX` button.
+- **Practical Creator Tools:** Solo **Countdown Timer (`0s / 3s / 5s`)**, live **Stability Indicator (`STEADY / MOVING / SHAKE!`)**, and live **EV Meter Bar**.
+- **Multilingual Hybrid AI:** Passes `ShotIntent` + `DirectorLanguage` (EN / HI / PA) straight to Gemini 2.5 Flash when Hybrid toggle is ON.
