@@ -83,3 +83,9 @@ The user tested v1 and rightly felt it is too basic compared to a real pro cinem
 - **GitHub Actions CI:** `.github/workflows/build_app.yml` currently builds on `ubuntu-latest` with Java 17 + Flutter `3.24.5` (`flutter build apk --release`).
 - **Known Warning to Clean Up in v2:** `flutter_plugin_android_lifecycle` requested `compileSdk = 35` (the build still succeeded in 5m 7s, but explicitly setting `compileSdk = 35` and `minSdk = 24` in `android/app/build.gradle` will keep Gradle clean as new plugins like ML Kit / Camera2Interop are added).
 - **Local Git:** Already initialized on branch `main` at `E:\Coding Projects\aPP\cineai_director` with remote `origin` pointing to `https://github.com/NavjotSingh910/cineai_director.git`.
+
+---
+
+## 5. Latest CI Fix Log
+- **Commit `8028115` (Fixed CI `flutter analyze` failure on v2):** `flutter create .` had generated a default `test/widget_test.dart` referencing `MyApp` instead of `CineAIDirectorApp`. Added a valid `test/widget_test.dart` referencing `CineAIDirectorApp`—`Analyze Dart code` now passes cleanly. Keep `test/widget_test.dart` in sync if the root widget name ever changes.
+- **CI Kotlin Upgrade (Fixed `:flutter_tts:compileReleaseKotlin`):** Upgraded `.github/workflows/build_app.yml` from Flutter `3.24.5` (Kotlin `1.8.22`) to Flutter `3.29.3` and enforced Kotlin Gradle plugin `2.1.0` in `android/settings.gradle(.kts)` so `flutter_tts` compiles cleanly.

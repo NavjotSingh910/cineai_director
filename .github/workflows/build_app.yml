@@ -21,13 +21,13 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.5'
+          flutter-version: '3.29.3'
           channel: 'stable'
 
       - name: Ensure Android project scaffolding
         run: flutter create . --org com.cineai --project-name cineai_director --platforms=android
 
-      - name: Configure Android compileSdk 35, minSdk 24, and bundled ML Kit Face Detection
+      - name: Configure Android compileSdk 35, minSdk 24, Kotlin 2.1.0, and bundled ML Kit Face Detection
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -57,6 +57,17 @@ jobs:
 
           target.write_text(text, encoding="utf-8")
 
+          # Ensure Kotlin Gradle plugin is >= 2.1.0 (required by flutter_tts)
+          for sp in [Path("android/settings.gradle"), Path("android/settings.gradle.kts")]:
+              if sp.exists():
+                  stext = sp.read_text(encoding="utf-8")
+                  stext = re.sub(
+                      r'(id\s*\(?\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\)?\s+version\s+["\'])[^"\']+(["\'])',
+                      r'\g<1>2.1.0\g<2>',
+                      stext,
+                  )
+                  sp.write_text(stext, encoding="utf-8")
+
           props_path = Path("android/gradle.properties")
           if props_path.exists():
               props = props_path.read_text(encoding="utf-8")
@@ -64,7 +75,7 @@ jobs:
                   props += "\nandroid.suppressUnsupportedCompileSdk=35\n"
                   props_path.write_text(props, encoding="utf-8")
 
-          print(f"Patched {target} cleanly.")
+          print(f"Patched {target} and Kotlin Gradle plugin cleanly.")
           PY
 
       - name: Get dependencies
